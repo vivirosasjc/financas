@@ -209,6 +209,7 @@ const DEFAULT = {
   incomeCats: ['Salário','Férias','13º salário','Extra','INSS','Outros'],
   savings: [],  // {id, box, who, kind:'in'|'out', value, date, monthly, end, obs}
   boxes: ['Poupança','Caixinha Nubank','Cofrinho Mercado Pago'],
+  atelie: {on:false, bank:null, who:'p1'}, // pagamentos do app Detalhes Artesanais viram receitas
   banks: [],    // [{id, name, who, limit (cheque especial), rate (% ao mês), since}]
   banklog: [],  // saldo conferido no extrato: {id, bank, at:'YYYY-MM-DDTHH:MM', balance}
   transfers: [],// {id, from, to, value, at, obs}
@@ -229,7 +230,7 @@ const clean = o => JSON.parse(JSON.stringify(o));
 const cpId = k => encodeURIComponent(k).replace(/\./g,'%2E');
 function putItem(col,o){ setDoc(doc(casa,col,o.id), clean(o)).catch(writeErr); }
 function delItem(col,id){ deleteDoc(doc(casa,col,id)).catch(writeErr); }
-function putConfig(){ setDoc(casa, clean({people:db.people,categories:db.categories,cards:db.cards,income:db.income,cardInfo:db.cardInfo,incomeCats:db.incomeCats,boxes:db.boxes,budget:db.budget,od:db.od,banks:db.banks}), {merge:true}).catch(writeErr); }
+function putConfig(){ setDoc(casa, clean({people:db.people,categories:db.categories,cards:db.cards,income:db.income,cardInfo:db.cardInfo,incomeCats:db.incomeCats,boxes:db.boxes,budget:db.budget,od:db.od,banks:db.banks,atelie:db.atelie}), {merge:true}).catch(writeErr); }
 function setIncome(k,v){ const r=doc(casa,'income',cpId(k)); (v!=null?setDoc(r,{k,v}):deleteDoc(r)).catch(writeErr); }
 function setCardPaid(k,at){ const r=doc(casa,'cardPaid',cpId(k)); (at?setDoc(r,{k,at}):deleteDoc(r)).catch(writeErr); }
 function writeErr(e){ console.error(e); toast(e.code==='permission-denied'?'Sem permissão para salvar':'Erro ao salvar: '+(e.code||e.message)); }
@@ -247,7 +248,7 @@ async function importAll(d, replace){
     categories:replace?(d.categories||db.categories):[...new Set([...db.categories,...(d.categories||[])])],
     cards:replace?(d.cards||db.cards):[...new Set([...db.cards,...(d.cards||[])])],
     income:d.income||db.income, cardInfo:{...db.cardInfo,...(d.cardInfo||{})},
-    incomeCats:[...new Set([...(db.incomeCats||[]),...(d.incomeCats||[])])], boxes:[...new Set([...(db.boxes||[]),...(d.boxes||[])])], budget:d.budget||db.budget, od:d.od||db.od, banks:d.banks||db.banks };
+    incomeCats:[...new Set([...(db.incomeCats||[]),...(d.incomeCats||[])])], boxes:[...new Set([...(db.boxes||[]),...(d.boxes||[])])], budget:d.budget||db.budget, od:d.od||db.od, banks:d.banks||db.banks, atelie:d.atelie||db.atelie };
   ops.push([casa,clean(cfg)]);
   await bulk(ops);
 }
@@ -255,7 +256,7 @@ async function wipeAll(){
   const ops=[]; COLS.forEach(c=>db[c].forEach(o=>ops.push([doc(casa,c,o.id),null])));
   Object.keys(db.cardPaid).forEach(k=>ops.push([doc(casa,'cardPaid',cpId(k)),null]));
   Object.keys(db.incomeMonth).forEach(k=>ops.push([doc(casa,'income',cpId(k)),null]));
-  ops.push([casa,clean({people:DEFAULT.people,categories:DEFAULT.categories,cards:DEFAULT.cards,income:DEFAULT.income,cardInfo:{},incomeCats:DEFAULT.incomeCats,boxes:DEFAULT.boxes,budget:{},od:[],banks:[]})]);
+  ops.push([casa,clean({people:DEFAULT.people,categories:DEFAULT.categories,cards:DEFAULT.cards,income:DEFAULT.income,cardInfo:{},incomeCats:DEFAULT.incomeCats,boxes:DEFAULT.boxes,budget:{},od:[],banks:[],atelie:{on:false,bank:null,who:'p1'}})]);
   await bulk(ops);
 }
 
@@ -275,21 +276,64 @@ let renderPending=false;
 const typing=()=>{ const a=document.activeElement; return a && view && view.contains(a) && (a.tagName==='INPUT'||a.tagName==='SELECT'); };
 const scheduleRender=()=>{ clearTimeout(rTimer); rTimer=setTimeout(()=>{ if(!gotConfig) return; hideAuth(); if(typing()){ renderPending=true; return; } render(); },30); };
 document.addEventListener('focusout',()=>setTimeout(()=>{ if(renderPending && !typing()){ renderPending=false; render(); } },60));
-function stopSync(){ unsubs.forEach(u=>u()); unsubs=[]; gotConfig=false; loadedCols=new Set(); odMigrated=false; db=structuredClone(DEFAULT); }
+function stopSync(){ stopAtelie(); unsubs.forEach(u=>u()); unsubs=[]; gotConfig=false; loadedCols=new Set(); odMigrated=false; db=structuredClone(DEFAULT); }
 function syncErr(e){ console.error(e); if(e.code==='permission-denied') showAuth('denied'); else toast('Erro de sincronização: '+(e.code||e.message)); }
 function startSync(){
   stopSync();
   unsubs.push(onSnapshot(casa, s=>{
     const d=s.data();
-    if(d){ ['people','categories','cards','income','cardInfo','incomeCats','boxes','budget','od','banks'].forEach(k=>{ if(d[k]) db[k]=d[k]; }); }
+    if(d){ ['people','categories','cards','income','cardInfo','incomeCats','boxes','budget','od','banks','atelie'].forEach(k=>{ if(d[k]) db[k]=d[k]; }); }
     else if(!s.metadata.fromCache){ putConfig(); }
+    startAtelie();
     gotConfig=true; migrateOD(); scheduleRender();
     if(!quickDone && new URLSearchParams(location.search).get('nova')==='despesa'){ quickDone=true; history.replaceState(null,'',location.pathname);
       setTimeout(()=>{ tab='resumo'; render(); formConta('var'); },120); }
   }, syncErr));
-  COLS.forEach(c=>unsubs.push(onSnapshot(collection(casa,c), s=>{ db[c]=s.docs.map(d=>({...d.data(), id:d.id})); loadedCols.add(c); migrateOD(); scheduleRender(); }, syncErr)));
+  COLS.forEach(c=>unsubs.push(onSnapshot(collection(casa,c), s=>{ db[c]=s.docs.map(d=>({...d.data(), id:d.id})); loadedCols.add(c); migrateOD(); if(c==='receitas') scheduleAtelie(); scheduleRender(); }, syncErr)));
   unsubs.push(onSnapshot(collection(casa,'income'), s=>{ db.incomeMonth=Object.fromEntries(s.docs.map(d=>[d.data().k,d.data().v])); scheduleRender(); }, syncErr));
   unsubs.push(onSnapshot(collection(casa,'cardPaid'), s=>{ db.cardPaid=Object.fromEntries(s.docs.map(d=>[d.data().k,d.data().at])); scheduleRender(); }, syncErr));
+}
+
+/* ---------- App do ateliê (Detalhes Artesanais) ----------
+   O ateliê guarda tudo em usuarios/{uid}/dados/{pedidos|clientes|produtos} → { v: [...] }.
+   Cada pagamento de um pedido vira uma receita aqui (id fixo "at-<pedido>-<n>"), sempre espelhando o ateliê. */
+const AT_CAT='Detalhes Artesanais';
+let atUnsubs=[], atData={pedidos:null,clientes:[],produtos:[]}, atStatus='', atTimer=null, atKey='';
+function stopAtelie(){ atUnsubs.forEach(u=>u()); atUnsubs=[]; atData={pedidos:null,clientes:[],produtos:[]}; atKey=''; }
+function startAtelie(){
+  const u=auth.currentUser, on=!!(db.atelie&&db.atelie.on);
+  const key = on&&u ? u.uid : '';
+  if(key===atKey) { if(key) scheduleAtelie(); return; }
+  stopAtelie(); atKey=key; if(!key) { atStatus=''; return; }
+  atStatus='Conectando ao app do ateliê…';
+  ['pedidos','clientes','produtos'].forEach(c=>atUnsubs.push(onSnapshot(doc(fs,'usuarios',u.uid,'dados',c), snap=>{
+    const d=snap.data(); atData[c] = d&&Array.isArray(d.v) ? d.v : (c==='pedidos'?[]:[]);
+    scheduleAtelie();
+  }, err=>{ console.warn(err); atStatus = err.code==='permission-denied' ? 'Sem permissão para ler o ateliê: confira as regras do Firebase (veja as instruções).' : 'Erro ao ler o ateliê: '+(err.code||err.message); scheduleRender(); })));
+}
+function scheduleAtelie(){ clearTimeout(atTimer); atTimer=setTimeout(syncAtelie,400); }
+function atelieDesired(){
+  const cfg=db.atelie||{}, out={};
+  const cli=id=>(atData.clientes.find(c=>c.id===id)||{}).nome||'Cliente';
+  const prod=i=>(atData.produtos.find(p=>p.id===i.produtoId)||{}).nome||i.nome||'Item';
+  (atData.pedidos||[]).forEach(p=>(p.pagamentos||[]).forEach((x,k)=>{ const v=Math.round(num(x.valor)*100)/100; if(!v||!x.data) return;
+    const itens=(p.itens||[]).map(i=>`${num(i.qtd)}× ${prod(i)}`).join(', ');
+    const id='at-'+p.id+'-'+k;
+    out[id]={id,src:'atelie',pedido:p.id,desc:cli(p.clienteId)+(itens?' · '+itens:''),cat:AT_CAT,value:v,who:cfg.who||'p1',date:x.data,bank:cfg.bank||null,monthly:false,end:null,obs:(x.obs||'')}; }));
+  return out;
+}
+async function syncAtelie(){
+  if(!gotConfig || !loadedCols.has('receitas') || atData.pedidos===null || !(db.atelie&&db.atelie.on)) return;
+  const want=atelieDesired(), have=Object.fromEntries((db.receitas||[]).filter(r=>r.src==='atelie').map(r=>[r.id,r]));
+  const F=['desc','cat','value','who','date','bank','obs','pedido'], same=(a,b)=>F.every(f=>(a[f]??null)===(b[f]??null));
+  const ops=[];
+  Object.values(want).forEach(r=>{ if(!have[r.id]||!same(r,have[r.id])) ops.push([doc(casa,'receitas',r.id),clean(r)]); });
+  Object.keys(have).forEach(id=>{ if(!want[id]) ops.push([doc(casa,'receitas',id),null]); });
+  if(!(db.incomeCats||[]).includes(AT_CAT)){ db.incomeCats=[...(db.incomeCats||[]),AT_CAT]; putConfig(); }
+  const n=Object.keys(want).length;
+  atStatus = n ? `${n} pagamento${n>1?'s':''} do ateliê sincronizado${n>1?'s':''}.` : 'Conectado. Nenhum pagamento registrado no ateliê ainda.';
+  if(ops.length){ try{ await bulk(ops); }catch(e){ writeErr(e); } }
+  scheduleRender();
 }
 
 /* ---------- Login ---------- */
@@ -1008,7 +1052,7 @@ function renderSalarios(){
         ${pl.track?`<button class="amt" data-income="${w}|${g.pay.id}" aria-label="Alterar valor">${brl(g.amount)} ✎</button>`:''}</div>
       ${g.extras.map(x=>`<div class="item" data-rec="${x.r.id}">
         <div class="check on" style="background:var(--brand);border-color:var(--brand);cursor:default">+</div>
-        <div class="main"><div class="title">${esc(x.r.desc)}</div><div class="sub"><span class="chip fix">${esc(x.r.cat)}</span>entra em ${dshort(x.date)}${x.r.monthly?' · todo mês':''}</div>${x.r.obs?`<div class="obs">${esc(x.r.obs)}</div>`:''}</div>
+        <div class="main"><div class="title">${esc(x.r.desc)}</div><div class="sub"><span class="chip fix">${esc(x.r.cat)}</span>${x.r.src==='atelie'?'<span class="chip p2">ateliê</span>':''}entra em ${dshort(x.date)}${x.r.monthly?' · todo mês':''}</div>${x.r.obs?`<div class="obs">${esc(x.r.obs)}</div>`:''}</div>
         <div class="val pos">+ ${brl(x.r.value)}</div></div>`).join('')}
       ${g.saves.map(x=>`<div class="item" data-sav="${x.r.id}">
         <div class="check" style="border-color:var(--brand-soft);background:var(--brand-soft);color:var(--brand);cursor:default">${icon('bank')}</div>
@@ -1147,6 +1191,12 @@ function renderConfig(){
     </div>
     <div class="card"><h2>Categorias</h2><div id="cats">${db.categories.map((c,i)=>`<div class="listedit"><span>${esc(c)}</span><button data-delcat="${i}" aria-label="Remover">✕</button></div>`).join('')}</div>
       <div class="addline"><input id="newcat" placeholder="Nova categoria"><button id="addcat">Adicionar</button></div></div>
+    <div class="card"><h2>App do ateliê</h2>
+      <label style="display:flex;gap:10px;align-items:center;font-weight:600"><input type="checkbox" id="atOn" ${db.atelie&&db.atelie.on?'checked':''} style="width:22px;height:22px"> Trazer os pagamentos da Detalhes Artesanais</label>
+      <p class="muted" style="margin:6px 0 10px;font-size:.85rem">Cada pagamento registrado num pedido do app do ateliê (sinal ou "Marcar como pago") entra aqui como receita na categoria Detalhes Artesanais. Use a mesma conta Google nos dois apps.</p>
+      <div class="f2"><label class="f">Cai no banco<select id="atBank">${bankOpts(db.atelie&&db.atelie.bank)}</select></label>
+        <label class="f">De quem é<select id="atWho"><option value="p1" ${(db.atelie&&db.atelie.who)!=='p2'?'selected':''}>${esc(pname('p1'))}</option><option value="p2" ${(db.atelie&&db.atelie.who)==='p2'?'selected':''}>${esc(pname('p2'))}</option></select></label></div>
+      ${db.atelie&&db.atelie.on?`<p class="${/Sem permissão|Erro/.test(atStatus)?'neg':'muted'}" style="margin:0;font-size:.85rem">${esc(atStatus||'')}</p>`:''}</div>
     <div class="card"><h2>Bancos</h2>
       ${banksOf().map(b=>`<div class="listedit"><span data-bankedit="${b.id}" style="cursor:pointer">${esc(b.name)} <small class="muted">· ${esc(pname(b.who||'p1'))}${b.limit?' · cheque especial '+brl(b.limit):''} ›</small></span></div>`).join('')||'<p class="muted" style="margin-top:0">Cadastre suas contas bancárias (onde cai o salário, onde movimenta no dia a dia, onde cai o INSS…) e o limite do cheque especial de cada uma.</p>'}
       <button class="btn primary" style="width:100%;margin-top:8px" data-banknew="1">+ Adicionar banco</button></div>
@@ -1206,6 +1256,8 @@ function renderConfig(){
   if(oldBtn) oldBtn.onclick=()=>{ let d; try{ d=JSON.parse(localStorage.getItem(OLDKEY)); }catch(e){}
     if(!d) return; toast('Enviando…');
     importAll(d,false).then(()=>{ localStorage.setItem(OLDKEY+'-enviado',localStorage.getItem(OLDKEY)); localStorage.removeItem(OLDKEY); toast('Dados enviados para a nuvem'); render(); }).catch(writeErr); };
+  const atSave=()=>{ db.atelie={on:document.getElementById('atOn').checked, bank:document.getElementById('atBank').value||null, who:document.getElementById('atWho').value}; putConfig(); startAtelie(); scheduleAtelie(); render(); };
+  ['atOn','atBank','atWho'].forEach(id=>document.getElementById(id).addEventListener('change',atSave));
   document.getElementById('lockCfg').onclick=()=>formLock();
   if(document.getElementById('lockNow')) document.getElementById('lockNow').onclick=()=>showLock();
   document.getElementById('logout').onclick=()=>{ if(confirm('Sair desta conta neste aparelho?')) signOut(auth); };
@@ -1469,6 +1521,17 @@ function boxHistory(box){
     ov.querySelectorAll('[data-hsav]').forEach(el=>el.onclick=()=>{ close(); formGuardar(db.savings.find(x=>x.id===el.dataset.hsav)); }); });
 }
 
+function atelieInfo(r){
+  openSheet(`<h3>${esc(r.desc)}</h3>
+    <div class="big pos">+ ${brl(r.value)}</div>
+    <div class="sumline"><span>Recebido em</span><span>${dlabel(r.date)}</span></div>
+    <div class="sumline"><span>Categoria</span><span>${esc(r.cat)}</span></div>
+    <div class="sumline"><span>Banco</span><span>${esc(bankName(r.bank)||'não informado')}</span></div>
+    ${r.obs?`<div class="sumline"><span>Observação</span><span>${esc(r.obs)}</span></div>`:''}
+    <p class="hint" style="margin-top:12px">Este recebimento vem do app do ateliê. Para mudar ou apagar, edite o pagamento do pedido lá: aqui atualiza sozinho. O banco você muda em Ajustes → App do ateliê.</p>
+    <div class="actions"><a class="btn primary" style="text-align:center;text-decoration:none" href="../atelie/" target="_blank" rel="noopener">Abrir o ateliê</a><button class="btn" id="cancel">Fechar</button></div>`,
+  (ov,close)=>{ ov.querySelector('#cancel').onclick=close; });
+}
 function formReceita(o){
   const isNew=!o;
   o=o||{desc:'',cat:'Extra',value:'',who:'p1',date:defaultDate(),monthly:false,end:null,obs:''};
@@ -1556,7 +1619,7 @@ view.addEventListener('click',e=>{
   if(d.gomonth){ month=d.gomonth; tab='salarios'; render(); window.scrollTo(0,0); return; }
   if(d.pwho){ pWho=d.pwho; render(); return; }
   if(d.pcat){ pCat=d.pcat; render(); return; }
-  if(d.rec){ formReceita(db.receitas.find(x=>x.id===d.rec)); return; }
+  if(d.rec){ const r=db.receitas.find(x=>x.id===d.rec); if(r&&r.src==='atelie'){ atelieInfo(r); return; } formReceita(r); return; }
   if(d.goto){ tab=d.goto; render(); window.scrollTo(0,0); return; }
   if(d.cardcfg!==undefined){ formCartao(d.cardcfg); return; }
   if(d.income){ const [w,id]=d.income.split('|'), pay=paysOf(w).find(x=>x.id===id); if(!pay) return;
