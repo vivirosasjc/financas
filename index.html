@@ -194,7 +194,7 @@ let fs;
 try { fs = initializeFirestore(fbApp, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) }); }
 catch(e) { fs = initializeFirestore(fbApp, {}); }
 const casa = doc(fs, 'casas', 'principal');
-const COLS = ['fixed','variable','purchases','receitas','savings'];
+const COLS = ['fixed','variable','purchases','receitas','savings','odlog'];
 
 /* ---------- Dados ---------- */
 const OLDKEY = 'financas-casa-v1';
@@ -209,6 +209,8 @@ const DEFAULT = {
   incomeCats: ['Salário','Férias','13º salário','Extra','INSS','Outros'],
   savings: [],  // {id, box, who, kind:'in'|'out', value, date, monthly, end, obs}
   boxes: ['Poupança','Caixinha Nubank','Cofrinho Mercado Pago'],
+  od: [],       // cheque especial: [{id, bank, limit, rate (% ao mês), who}]
+  odlog: [],    // atualizações do saldo usado: {id, acc, date, used}
   budget: {},   // {p1:{total:3200, cats:{'Mercado':800}}, p2:{...}} — orçamento mensal de gastos
   cardPaid: {}, // {'YYYY-MM|cartão|p1': 'data/hora'}
   // Recebimentos: rule 'day' = dia fixo do mês; 'bday' = Nº dia útil (seg–sex, sem feriados nacionais)
@@ -224,7 +226,7 @@ const clean = o => JSON.parse(JSON.stringify(o));
 const cpId = k => encodeURIComponent(k).replace(/\./g,'%2E');
 function putItem(col,o){ setDoc(doc(casa,col,o.id), clean(o)).catch(writeErr); }
 function delItem(col,id){ deleteDoc(doc(casa,col,id)).catch(writeErr); }
-function putConfig(){ setDoc(casa, clean({people:db.people,categories:db.categories,cards:db.cards,income:db.income,cardInfo:db.cardInfo,incomeCats:db.incomeCats,boxes:db.boxes,budget:db.budget}), {merge:true}).catch(writeErr); }
+function putConfig(){ setDoc(casa, clean({people:db.people,categories:db.categories,cards:db.cards,income:db.income,cardInfo:db.cardInfo,incomeCats:db.incomeCats,boxes:db.boxes,budget:db.budget,od:db.od}), {merge:true}).catch(writeErr); }
 function setIncome(k,v){ const r=doc(casa,'income',cpId(k)); (v!=null?setDoc(r,{k,v}):deleteDoc(r)).catch(writeErr); }
 function setCardPaid(k,at){ const r=doc(casa,'cardPaid',cpId(k)); (at?setDoc(r,{k,at}):deleteDoc(r)).catch(writeErr); }
 function writeErr(e){ console.error(e); toast(e.code==='permission-denied'?'Sem permissão para salvar':'Erro ao salvar: '+(e.code||e.message)); }
@@ -242,7 +244,7 @@ async function importAll(d, replace){
     categories:replace?(d.categories||db.categories):[...new Set([...db.categories,...(d.categories||[])])],
     cards:replace?(d.cards||db.cards):[...new Set([...db.cards,...(d.cards||[])])],
     income:d.income||db.income, cardInfo:{...db.cardInfo,...(d.cardInfo||{})},
-    incomeCats:[...new Set([...(db.incomeCats||[]),...(d.incomeCats||[])])], boxes:[...new Set([...(db.boxes||[]),...(d.boxes||[])])], budget:d.budget||db.budget };
+    incomeCats:[...new Set([...(db.incomeCats||[]),...(d.incomeCats||[])])], boxes:[...new Set([...(db.boxes||[]),...(d.boxes||[])])], budget:d.budget||db.budget, od:d.od||db.od };
   ops.push([casa,clean(cfg)]);
   await bulk(ops);
 }
@@ -250,7 +252,7 @@ async function wipeAll(){
   const ops=[]; COLS.forEach(c=>db[c].forEach(o=>ops.push([doc(casa,c,o.id),null])));
   Object.keys(db.cardPaid).forEach(k=>ops.push([doc(casa,'cardPaid',cpId(k)),null]));
   Object.keys(db.incomeMonth).forEach(k=>ops.push([doc(casa,'income',cpId(k)),null]));
-  ops.push([casa,clean({people:DEFAULT.people,categories:DEFAULT.categories,cards:DEFAULT.cards,income:DEFAULT.income,cardInfo:{},incomeCats:DEFAULT.incomeCats,boxes:DEFAULT.boxes,budget:{}})]);
+  ops.push([casa,clean({people:DEFAULT.people,categories:DEFAULT.categories,cards:DEFAULT.cards,income:DEFAULT.income,cardInfo:{},incomeCats:DEFAULT.incomeCats,boxes:DEFAULT.boxes,budget:{},od:[]})]);
   await bulk(ops);
 }
 
@@ -267,7 +269,7 @@ function startSync(){
   stopSync();
   unsubs.push(onSnapshot(casa, s=>{
     const d=s.data();
-    if(d){ ['people','categories','cards','income','cardInfo','incomeCats','boxes','budget'].forEach(k=>{ if(d[k]) db[k]=d[k]; }); }
+    if(d){ ['people','categories','cards','income','cardInfo','incomeCats','boxes','budget','od'].forEach(k=>{ if(d[k]) db[k]=d[k]; }); }
     else if(!s.metadata.fromCache){ putConfig(); }
     gotConfig=true; scheduleRender();
     if(!quickDone && new URLSearchParams(location.search).get('nova')==='despesa'){ quickDone=true; history.replaceState(null,'',location.pathname);
@@ -447,7 +449,7 @@ function summary(k){
   return s;
 }
 
-const ICONS={"home": "<path d=\"M3 10.5 12 3l9 7.5\"/><path d=\"M5 9.5V21h14V9.5\"/><path d=\"M10 21v-6h4v6\"/>", "coins": "<ellipse cx=\"9\" cy=\"6\" rx=\"6\" ry=\"2.5\"/><path d=\"M3 6v4c0 1.4 2.7 2.5 6 2.5s6-1.1 6-2.5V6\"/><path d=\"M3 10v4c0 1.4 2.7 2.5 6 2.5\"/><ellipse cx=\"16\" cy=\"14\" rx=\"5\" ry=\"2.2\"/><path d=\"M11 14v4c0 1.2 2.2 2.2 5 2.2s5-1 5-2.2v-4\"/>", "calendar": "<rect x=\"3\" y=\"4.5\" width=\"18\" height=\"16\" rx=\"2.5\"/><path d=\"M3 9.5h18M8 3v3M16 3v3\"/><path d=\"M7.5 13.5h3M7.5 17h6\"/>", "card": "<rect x=\"2.5\" y=\"5\" width=\"19\" height=\"14\" rx=\"2.5\"/><path d=\"M2.5 10h19M6 15h4\"/>", "gear": "<circle cx=\"12\" cy=\"12\" r=\"3\"/><path d=\"M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6\"/><circle cx=\"12\" cy=\"12\" r=\"6.3\"/>", "chart": "<path d=\"M5 20v-8M10.5 20V5M16 20v-6M21.5 20h-19\"/>", "pie": "<path d=\"M21 12A9 9 0 1 1 12 3v9z\"/><path d=\"M15 3.5A9 9 0 0 1 20.5 9H15z\"/>", "bank": "<path d=\"M3 9.5 12 4l9 5.5\"/><path d=\"M5 10v8M9.5 10v8M14.5 10v8M19 10v8\"/><path d=\"M3 20.5h18\"/>", "bell": "<path d=\"M6 16v-5a6 6 0 1 1 12 0v5l1.5 2h-15z\"/><path d=\"M10 20.5a2 2 0 0 0 4 0\"/>", "wallet": "<rect x=\"3\" y=\"6\" width=\"18\" height=\"14\" rx=\"2.5\"/><path d=\"M16.5 11h4.5v4h-4.5a2 2 0 0 1 0-4z\"/><path d=\"M6 6l9.5-3 1 3\"/>", "target": "<circle cx=\"12\" cy=\"12\" r=\"9\"/><circle cx=\"12\" cy=\"12\" r=\"5\"/><circle cx=\"12\" cy=\"12\" r=\"1.5\"/>", "trend": "<path d=\"M3 17l6-6 4 4 8-8\"/><path d=\"M15 7h6v6\"/>"};
+const ICONS={"home": "<path d=\"M3 10.5 12 3l9 7.5\"/><path d=\"M5 9.5V21h14V9.5\"/><path d=\"M10 21v-6h4v6\"/>", "coins": "<ellipse cx=\"9\" cy=\"6\" rx=\"6\" ry=\"2.5\"/><path d=\"M3 6v4c0 1.4 2.7 2.5 6 2.5s6-1.1 6-2.5V6\"/><path d=\"M3 10v4c0 1.4 2.7 2.5 6 2.5\"/><ellipse cx=\"16\" cy=\"14\" rx=\"5\" ry=\"2.2\"/><path d=\"M11 14v4c0 1.2 2.2 2.2 5 2.2s5-1 5-2.2v-4\"/>", "calendar": "<rect x=\"3\" y=\"4.5\" width=\"18\" height=\"16\" rx=\"2.5\"/><path d=\"M3 9.5h18M8 3v3M16 3v3\"/><path d=\"M7.5 13.5h3M7.5 17h6\"/>", "card": "<rect x=\"2.5\" y=\"5\" width=\"19\" height=\"14\" rx=\"2.5\"/><path d=\"M2.5 10h19M6 15h4\"/>", "gear": "<circle cx=\"12\" cy=\"12\" r=\"3\"/><path d=\"M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6\"/><circle cx=\"12\" cy=\"12\" r=\"6.3\"/>", "chart": "<path d=\"M5 20v-8M10.5 20V5M16 20v-6M21.5 20h-19\"/>", "pie": "<path d=\"M21 12A9 9 0 1 1 12 3v9z\"/><path d=\"M15 3.5A9 9 0 0 1 20.5 9H15z\"/>", "bank": "<path d=\"M3 9.5 12 4l9 5.5\"/><path d=\"M5 10v8M9.5 10v8M14.5 10v8M19 10v8\"/><path d=\"M3 20.5h18\"/>", "bell": "<path d=\"M6 16v-5a6 6 0 1 1 12 0v5l1.5 2h-15z\"/><path d=\"M10 20.5a2 2 0 0 0 4 0\"/>", "wallet": "<rect x=\"3\" y=\"6\" width=\"18\" height=\"14\" rx=\"2.5\"/><path d=\"M16.5 11h4.5v4h-4.5a2 2 0 0 1 0-4z\"/><path d=\"M6 6l9.5-3 1 3\"/>", "target": "<circle cx=\"12\" cy=\"12\" r=\"9\"/><circle cx=\"12\" cy=\"12\" r=\"5\"/><circle cx=\"12\" cy=\"12\" r=\"1.5\"/>", "alert": "<path d=\"M12 3 2.5 20h19z\"/><path d=\"M12 9.5v5M12 17.5v.5\"/>", "trend": "<path d=\"M3 17l6-6 4 4 8-8\"/><path d=\"M15 7h6v6\"/>"};
 const icon=n=>`<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n]}</svg>`;
 /* ---------- Salários e vencimentos ---------- */
 const pad2 = n => String(n).padStart(2,'0');
@@ -672,6 +674,84 @@ function formBudget(w){
       db.budget=db.budget||{}; db.budget[w]={total:num($('btotal').value)||0,cats}; putConfig(); close(); render(); }; });
 }
 
+/* ---------- Cheque especial ---------- */
+const odLogs = id => (db.odlog||[]).filter(x=>x.acc===id).sort((a,b)=>(b.date||'').localeCompare(a.date||'')||(b.ts||0)-(a.ts||0));
+const odUsed = id => { const l=odLogs(id); return l.length?l[0].used:0; };
+const odInterest = a => Math.round(odUsed(a.id)*(a.rate||0)/100*100)/100;
+function odPlan(U, r, n){ r=(r||0)/100; const pmt = r? U*r/(1-Math.pow(1+r,-n)) : U/n; return {pmt:Math.ceil(pmt*100)/100, total:Math.ceil(pmt*100)/100*n}; }
+function odHTML(){
+  const accs=db.od||[]; if(!accs.length) return '';
+  const tot=accs.reduce((a,x)=>a+odUsed(x.id),0), lim=accs.reduce((a,x)=>a+(x.limit||0),0), juros=accs.reduce((a,x)=>a+odInterest(x),0);
+  return `<div class="card"><h2>${icon('alert')}Cheque especial</h2>
+    <div class="row"><span>Usando <b class="${tot>0?'neg':'pos'}">${brl(tot)}</b> <span class="muted">de ${brl(lim)}</span></span></div>
+    ${juros?`<div class="sumline muted"><span>Juros estimados por mês</span><span class="neg">~ ${brl(juros)}</span></div>`:''}
+    ${accs.map(a=>{ const l=odLogs(a.id), u=l.length?l[0].used:0, prev=l[1], pct=a.limit?Math.min(100,u/a.limit*100):0;
+      const tr = prev ? (u<prev.used?`<span class="pos">↓ ${brl(prev.used-u)}</span>`:u>prev.used?`<span class="neg">↑ ${brl(u-prev.used)}</span>`:'<span class="muted">=</span>') : '';
+      return `<div class="item" data-od="${a.id}" style="display:block">
+        <div class="row"><b>${esc(a.bank)}</b><span>${u?`<b class="neg">− ${brl(u)}</b>`:'<b class="pos">zerado ✓</b>'}</span></div>
+        <div class="bbar"><i style="width:${pct}%;background:${pct>=80?'var(--danger)':'var(--alert)'}"></i></div>
+        <div class="row muted" style="font-size:.78rem"><span>${l.length?'atualizado em '+dshort(l[0].date):'toque para informar o saldo'} ${tr}</span><span>limite ${brl(a.limit||0)}</span></div></div>`; }).join('')}
+    <div class="actions" style="margin-top:10px"><button class="btn" data-odplan="1">Plano para zerar</button><button class="btn primary" data-od="${accs[0].id}">Atualizar saldo</button></div>
+    <p class="muted" style="margin:8px 0 0;font-size:.78rem">Toque num banco para atualizar quanto está usando. Os juros são uma estimativa (saldo usado × taxa ao mês).</p></div>`;
+}
+function formOD(a){ // cadastro do banco
+  const isNew=!a; a=a||{bank:'',limit:'',rate:'',who:'p1'};
+  openSheet(`<h3>${isNew?'Cheque especial: novo banco':'Editar '+esc(a.bank)}</h3>
+    <label class="f">Banco<input id="bank" value="${esc(a.bank)}" placeholder="Ex.: Itaú, Santander"></label>
+    <div class="f2"><label class="f">Limite (R$)<input id="limit" inputmode="decimal" value="${a.limit?fmtIn(a.limit):''}" placeholder="0,00"></label>
+      <label class="f">Juros ao mês (%)<input id="rate" inputmode="decimal" value="${a.rate?fmtIn(a.rate):''}" placeholder="Ex.: 7,9"></label></div>
+    <p class="hint">A taxa aparece no extrato ou no app do banco (às vezes como "taxa do limite" ou "juros do cheque especial").</p>
+    <label class="f">De quem é a conta${pickHTML('who',a.who)}</label>
+    ${isNew?`<label class="f">Quanto está usando hoje (R$)<input id="used" inputmode="decimal" placeholder="Ex.: 1.250,00 (0 se não estiver usando)"></label>`:''}
+    <div class="actions">${isNew?'':'<button class="btn danger" id="del">Excluir</button>'}<button class="btn" id="cancel">Cancelar</button><button class="btn primary" id="ok">Salvar</button></div>`,
+  (ov,close)=>{ const $=id=>ov.querySelector('#'+id); $('cancel').onclick=close;
+    if($('del')) $('del').onclick=()=>{ if(!confirm('Excluir este cheque especial e o histórico dele?')) return;
+      db.od=db.od.filter(x=>x.id!==a.id); odLogs(a.id).forEach(x=>{ db.odlog.splice(db.odlog.indexOf(x),1); delItem('odlog',x.id); }); putConfig(); close(); render(); };
+    $('ok').onclick=()=>{ const bank=$('bank').value.trim(); if(!bank){ toast('Informe o banco'); return; }
+      Object.assign(a,{bank,limit:num($('limit').value),rate:num($('rate').value),who:ov.querySelector('[data-pick=who]').dataset.val});
+      db.od=db.od||[];
+      if(isNew){ a.id=uid(); db.od.push(a); const u=$('used').value.trim(); if(u!==''){ const l={id:uid(),acc:a.id,date:today(),used:num(u),ts:Date.now()}; db.odlog=db.odlog||[]; db.odlog.push(l); putItem('odlog',l); } }
+      putConfig(); close(); render(); }; });
+}
+function formODUpdate(id){ // atualizar saldo usado
+  const a=(db.od||[]).find(x=>x.id===id); if(!a) return;
+  const l=odLogs(id);
+  openSheet(`<h3>${esc(a.bank)} · cheque especial</h3>
+    <div class="f2"><label class="f">Quanto está usando (R$)<input id="used" inputmode="decimal" value="${l.length?fmtIn(l[0].used):''}" placeholder="0 = zerado"></label>
+      <label class="f">Data<input id="date" type="date" value="${today()}"></label></div>
+    <p class="hint">Olhe o extrato: se o saldo está −R$ 850,00, informe 850. Limite ${brl(a.limit||0)}${a.rate?' · juros '+fmtIn(a.rate)+'% ao mês':''}.</p>
+    ${l.length?`<h3 style="font-size:.95rem;margin:12px 0 4px">Histórico</h3>${l.slice(0,8).map((x,i)=>{ const p=l[i+1]; return `<div class="sumline"><span>${dlabel(x.date)}</span><span>${x.used?brl(x.used):'zerado'} ${p?(x.used<p.used?'<span class="pos">↓</span>':x.used>p.used?'<span class="neg">↑</span>':''):''}</span></div>`; }).join('')}`:''}
+    <div class="actions" style="margin-top:12px"><button class="btn" id="edit">Editar banco</button><button class="btn" id="cancel">Fechar</button><button class="btn primary" id="ok">Salvar</button></div>`,
+  (ov,close)=>{ const $=id=>ov.querySelector('#'+id); $('cancel').onclick=close;
+    $('edit').onclick=()=>{ close(); formOD(a); };
+    $('ok').onclick=()=>{ const v=$('used').value.trim(); if(v===''){ toast('Informe o valor (0 se estiver zerado)'); return; }
+      const x={id:uid(),acc:id,date:$('date').value||today(),used:num(v),ts:Date.now()}; db.odlog=db.odlog||[]; db.odlog.push(x); putItem('odlog',x);
+      toast(x.used?'Saldo atualizado':'Zerado! 🎉'); close(); render(); }; });
+}
+function formODPlan(){
+  const accs=(db.od||[]).filter(a=>odUsed(a.id)>0);
+  if(!accs.length){ toast('Nenhum cheque especial em uso. 🎉'); return; }
+  openSheet(`<h3>Plano para zerar o cheque especial</h3>
+    <label class="f">Banco<select id="acc">${accs.map(a=>`<option value="${a.id}">${esc(a.bank)} — ${brl(odUsed(a.id))}</option>`).join('')}</select></label>
+    <label class="f">Em quantos meses quer zerar?<input id="n" type="number" min="1" max="36" inputmode="numeric" value="6"></label>
+    <div class="card" style="background:var(--brand-soft);border:0;box-shadow:none" id="res"></div>
+    <p class="hint">Cálculo aproximado, considerando a taxa de juros cadastrada e que você não use mais o limite nesse período. Ao criar a conta fixa, o valor entra no planejamento do salário que você escolher.</p>
+    <div class="f2"><label class="f">Pagar todo dia<input id="day" type="number" min="1" max="31" inputmode="numeric" value="16"></label>
+      <label class="f">A partir de<input id="start" type="month" value="${madd(today().slice(0,7),1)}"></label></div>
+    <div class="actions"><button class="btn" id="cancel">Fechar</button><button class="btn primary" id="ok">Criar conta fixa</button></div>`,
+  (ov,close)=>{ const $=id=>ov.querySelector('#'+id);
+    const calc=()=>{ const a=accs.find(x=>x.id===$('acc').value), n=Math.max(1,Math.min(36,parseInt($('n').value)||1)), U=odUsed(a.id), p=odPlan(U,a.rate,n);
+      $('res').innerHTML=`<div class="muted">Para zerar ${brl(U)} em ${n} ${n>1?'meses':'mês'}:</div><div class="big">${brl(p.pmt)}<span class="muted" style="font-size:1rem;font-weight:400"> /mês</span></div>
+        <div class="sumline"><span>Total pago</span><span>${brl(p.total)}</span></div><div class="sumline"><span>Desse total, juros</span><span class="neg">${brl(Math.max(0,p.total-U))}</span></div>
+        ${!a.rate?'<div class="sumline muted"><span>Sem taxa cadastrada: cálculo sem juros.</span></div>':''}`; return {a,n,p}; };
+    ['acc','n'].forEach(id=>$(id).addEventListener('input',calc)); calc();
+    $('cancel').onclick=close;
+    $('ok').onclick=()=>{ const {a,n,p}=calc(); const st=$('start').value||month;
+      if(!db.categories.includes('Cheque especial')){ db.categories.push('Cheque especial'); putConfig(); }
+      const f={id:uid(),desc:'Cobrir cheque especial – '+a.bank,cat:'Cheque especial',value:p.pmt,day:Math.max(1,Math.min(31,parseInt($('day').value)||16)),payer:a.who||'p1',start:st,end:madd(st,n-1),paid:{},obs:`Plano de ${n} meses para zerar o cheque especial`};
+      db.fixed.push(f); putItem('fixed',f); toast('Conta fixa criada: '+brl(p.pmt)+' por '+n+' meses'); close(); render(); }; });
+}
+
 function renderResumo(){
   const tracked=['p1','p2'].filter(w=>tracks(w)&&paysOf(w).length);
   if(tracked.length && !tracked.includes(pWho)) pWho=tracked[0];
@@ -722,6 +802,8 @@ function renderResumo(){
       `${x.due<t?'<div class="sub neg" style="margin-top:6px">⚠ vencida</div>':''}${itemRowHTML(x).replace('<div class="sub">','<div class="sub"><span class="chip '+x.who+'">'+esc(pname(x.who))+'</span>')}`).join('')
     :'<div class="empty" style="padding:14px">Nada para pagar nos próximos 10 dias. 🎉</div>'}
     ${up.length?`<div class="sumline total"><span>Total</span><span>${brl(up.reduce((a,x)=>a+x.value,0))}</span></div>`:''}</div>`;
+  // cheque especial
+  html+=odHTML();
   // orçamento
   html+=budgetHTML(tracked.length?pWho:'p1', month);
   // caixinhas
@@ -920,6 +1002,9 @@ function renderConfig(){
     </div>
     <div class="card"><h2>Categorias</h2><div id="cats">${db.categories.map((c,i)=>`<div class="listedit"><span>${esc(c)}</span><button data-delcat="${i}" aria-label="Remover">✕</button></div>`).join('')}</div>
       <div class="addline"><input id="newcat" placeholder="Nova categoria"><button id="addcat">Adicionar</button></div></div>
+    <div class="card"><h2>Cheque especial</h2>
+      ${(db.od||[]).map(a=>`<div class="listedit"><span data-odedit="${a.id}" style="cursor:pointer">${esc(a.bank)} <small class="muted">· limite ${brl(a.limit||0)}${a.rate?' · '+fmtIn(a.rate)+'% a.m.':''} ›</small></span></div>`).join('')||'<p class="muted" style="margin-top:0">Cadastre os bancos em que você usa o limite do cheque especial para acompanhar quanto está devendo e os juros.</p>'}
+      <button class="btn primary" style="width:100%;margin-top:8px" data-odnew="1">+ Adicionar banco</button></div>
     <div class="card"><h2>Caixinhas</h2><div>${(db.boxes||[]).map((c,i)=>`<div class="listedit"><span>${esc(c)} <small class="muted">· ${brl(boxBalance(c))}</small></span><button data-delbox="${i}" aria-label="Remover">✕</button></div>`).join('')}</div>
       <div class="addline"><input id="newbox" placeholder="Ex.: Caixinha viagem"><button id="addbox">Adicionar</button></div></div>
     <div class="card"><h2>Cartões</h2><div>${db.cards.map((c,i)=>`<div class="listedit"><span data-cardcfg="${esc(c)}" style="cursor:pointer">${esc(c)} <small class="muted">· ${db.cardInfo[c]&&db.cardInfo[c].due?'vence dia '+db.cardInfo[c].due:'toque para definir o vencimento'} ›</small></span><button data-delcard="${i}" aria-label="Remover">✕</button></div>`).join('')}</div>
@@ -1295,10 +1380,14 @@ document.getElementById('next').onclick=()=>{ month=madd(month,1); render(); };
 document.querySelectorAll('nav.tabs button').forEach(b=>b.onclick=()=>{ tab=b.dataset.tab; render(); window.scrollTo(0,0); });
 document.getElementById('fab').onclick=()=>{ tab==='resumo'?formConta('var'):tab==='cartao'?formCompra():tab==='salarios'?chooseAdd():fContas.type==='card'?formCompra():formConta(fContas.type==='fix'?'fix':'var'); };
 view.addEventListener('click',e=>{
-  const t=e.target.closest('[data-cview],[data-cal],[data-budget],[data-sav],[data-box],[data-addsav],[data-delbox],[data-pmonth],[data-gomonth],[data-pwho],[data-pcat],[data-rec],[data-income],[data-goto],[data-cardcfg],[data-cpay],[data-pay],[data-edit],[data-type],[data-who],[data-cwho],[data-ccard],[data-call],[data-delcat],[data-delcard]');
+  const t=e.target.closest('[data-od],[data-odplan],[data-odedit],[data-odnew],[data-cview],[data-cal],[data-budget],[data-sav],[data-box],[data-addsav],[data-delbox],[data-pmonth],[data-gomonth],[data-pwho],[data-pcat],[data-rec],[data-income],[data-goto],[data-cardcfg],[data-cpay],[data-pay],[data-edit],[data-type],[data-who],[data-cwho],[data-ccard],[data-call],[data-delcat],[data-delcard]');
   if(!t) return;
   const d=t.dataset;
   const pm=d.pm||month;
+  if(d.od){ formODUpdate(d.od); return; }
+  if(d.odplan){ formODPlan(); return; }
+  if(d.odedit){ formOD((db.od||[]).find(x=>x.id===d.odedit)); return; }
+  if(d.odnew){ formOD(); return; }
   if(d.cview){ cView=d.cview; render(); return; }
   if(d.cal){ calSel=d.cal; render(); return; }
   if(d.budget){ formBudget(d.budget); return; }
