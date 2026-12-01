@@ -137,6 +137,7 @@
   .cdot{min-width:8px;height:8px;border-radius:8px;display:block;font-style:normal;font-size:.62rem;line-height:14px;color:#fff;font-weight:700;padding:0}
   .cdot:not(:empty){height:14px;padding:0 4px}
   .cdot.late{background:var(--danger)} .cdot.open{background:var(--alert)} .cdot.paid{background:var(--brand)}
+  .odue{background:var(--danger-soft);border-color:#F3C7C2;color:var(--danger)} .odue .muted{color:#B5615A}
   .neg{color:var(--danger)!important}
   .ico{width:22px;height:22px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
   .card h2 .ico{color:var(--brand);width:20px;height:20px}
@@ -209,6 +210,7 @@ const DEFAULT = {
   incomeCats: ['Salário','Férias','13º salário','Extra','INSS','Outros'],
   savings: [],  // {id, box, who, kind:'in'|'out', value, date, monthly, end, obs}
   boxes: ['Poupança','Caixinha Nubank','Cofrinho Mercado Pago'],
+  pushKey: '',   // chave pública "Web Push" (VAPID) do Firebase Cloud Messaging
   atelie: {on:false, bank:null, who:'p1'}, // pagamentos do app Detalhes Artesanais viram receitas
   banks: [],    // [{id, name, who, limit (cheque especial), rate (% ao mês), since}]
   banklog: [],  // saldo conferido no extrato: {id, bank, at:'YYYY-MM-DDTHH:MM', balance}
@@ -230,7 +232,7 @@ const clean = o => JSON.parse(JSON.stringify(o));
 const cpId = k => encodeURIComponent(k).replace(/\./g,'%2E');
 function putItem(col,o){ setDoc(doc(casa,col,o.id), clean(o)).catch(writeErr); }
 function delItem(col,id){ deleteDoc(doc(casa,col,id)).catch(writeErr); }
-function putConfig(){ setDoc(casa, clean({people:db.people,categories:db.categories,cards:db.cards,income:db.income,cardInfo:db.cardInfo,incomeCats:db.incomeCats,boxes:db.boxes,budget:db.budget,od:db.od,banks:db.banks,atelie:db.atelie}), {merge:true}).catch(writeErr); }
+function putConfig(){ setDoc(casa, clean({people:db.people,categories:db.categories,cards:db.cards,income:db.income,cardInfo:db.cardInfo,incomeCats:db.incomeCats,boxes:db.boxes,budget:db.budget,od:db.od,banks:db.banks,atelie:db.atelie,pushKey:db.pushKey||''}), {merge:true}).catch(writeErr); }
 function setIncome(k,v){ const r=doc(casa,'income',cpId(k)); (v!=null?setDoc(r,{k,v}):deleteDoc(r)).catch(writeErr); }
 function setCardPaid(k,at){ const r=doc(casa,'cardPaid',cpId(k)); (at?setDoc(r,{k,at}):deleteDoc(r)).catch(writeErr); }
 function writeErr(e){ console.error(e); toast(e.code==='permission-denied'?'Sem permissão para salvar':'Erro ao salvar: '+(e.code||e.message)); }
@@ -274,18 +276,20 @@ function migrateOD(){ // cheque especial (versão anterior) vira banco
 // Não redesenha a tela enquanto a pessoa está digitando num campo; redesenha quando ela sai do campo.
 let renderPending=false;
 const typing=()=>{ const a=document.activeElement; return a && view && view.contains(a) && (a.tagName==='INPUT'||a.tagName==='SELECT'); };
-const scheduleRender=()=>{ clearTimeout(rTimer); rTimer=setTimeout(()=>{ if(!gotConfig) return; hideAuth(); if(typing()){ renderPending=true; return; } render(); },30); };
+const scheduleRender=()=>{ clearTimeout(rTimer); rTimer=setTimeout(()=>{ if(!gotConfig) return; hideAuth(); setTimeout(notifyOverdue,1500); if(typing()){ renderPending=true; return; } render(); },30); };
 document.addEventListener('focusout',()=>setTimeout(()=>{ if(renderPending && !typing()){ renderPending=false; render(); } },60));
-function stopSync(){ stopAtelie(); unsubs.forEach(u=>u()); unsubs=[]; gotConfig=false; loadedCols=new Set(); odMigrated=false; db=structuredClone(DEFAULT); }
+function stopSync(){ stopAtelie(); overdueNotified=false; unsubs.forEach(u=>u()); unsubs=[]; gotConfig=false; loadedCols=new Set(); odMigrated=false; db=structuredClone(DEFAULT); }
 function syncErr(e){ console.error(e); if(e.code==='permission-denied') showAuth('denied'); else toast('Erro de sincronização: '+(e.code||e.message)); }
 function startSync(){
   stopSync();
   unsubs.push(onSnapshot(casa, s=>{
     const d=s.data();
-    if(d){ ['people','categories','cards','income','cardInfo','incomeCats','boxes','budget','od','banks','atelie'].forEach(k=>{ if(d[k]) db[k]=d[k]; }); }
+    if(d){ ['people','categories','cards','income','cardInfo','incomeCats','boxes','budget','od','banks','atelie','pushKey'].forEach(k=>{ if(d[k]) db[k]=d[k]; }); }
     else if(!s.metadata.fromCache){ putConfig(); }
     startAtelie();
     gotConfig=true; migrateOD(); scheduleRender();
+    if(!quickDone && new URLSearchParams(location.search).get('ver')==='contas'){ quickDone=true; history.replaceState(null,'',location.pathname);
+      setTimeout(()=>{ tab='contas'; month=today().slice(0,7); cView='list'; render(); },120); }
     if(!quickDone && new URLSearchParams(location.search).get('nova')==='despesa'){ quickDone=true; history.replaceState(null,'',location.pathname);
       setTimeout(()=>{ tab='resumo'; render(); formConta('var'); },120); }
   }, syncErr));
@@ -334,6 +338,63 @@ async function syncAtelie(){
   atStatus = n ? `${n} pagamento${n>1?'s':''} do ateliê sincronizado${n>1?'s':''}.` : 'Conectado. Nenhum pagamento registrado no ateliê ainda.';
   if(ops.length){ try{ await bulk(ops); }catch(e){ writeErr(e); } }
   scheduleRender();
+}
+
+/* ---------- Notificações (push via Firebase Cloud Messaging) ----------
+   Cada aparelho que ativa guarda o "endereço" dele em casas/principal/devices.
+   O robô do GitHub (scripts/lembretes.mjs) lê as contas 3x ao dia e manda os avisos. */
+const PUSHKEY_LS='mf-push';
+const pushLocal=()=>{ try{ return JSON.parse(localStorage.getItem(PUSHKEY_LS)||'null'); }catch(e){ return null; } };
+let pushSupported=null;
+async function checkPush(){
+  if(pushSupported!==null) return pushSupported;
+  try{ if(!('Notification' in window) || !('serviceWorker' in navigator) || !('PushManager' in window)) return pushSupported=false;
+    const m=await import('https://www.gstatic.com/firebasejs/12.18.0/firebase-messaging.js'); pushSupported=await m.isSupported(); }
+  catch(e){ pushSupported=false; }
+  return pushSupported;
+}
+async function enablePush(who, scope){
+  if(!db.pushKey){ toast('Cole primeiro a chave Web Push (passo a passo no guia)'); return; }
+  const perm=await Notification.requestPermission();
+  if(perm!=='granted'){ toast('Notificações bloqueadas. Libere nas configurações do celular para este app.'); return; }
+  try{
+    const m=await import('https://www.gstatic.com/firebasejs/12.18.0/firebase-messaging.js');
+    const reg=await navigator.serviceWorker.ready;
+    const token=await m.getToken(m.getMessaging(fbApp),{vapidKey:db.pushKey.trim(),serviceWorkerRegistration:reg});
+    if(!token) throw new Error('sem token');
+    const id=cpId(token).slice(0,200);
+    await setDoc(doc(casa,'devices',id),{token,who,scope,email:(auth.currentUser&&auth.currentUser.email)||'',ua:navigator.userAgent.slice(0,120),at:nowStamp()});
+    localStorage.setItem(PUSHKEY_LS,JSON.stringify({id,who,scope}));
+    reg.showNotification('Notificações ativadas ✓',{body:'Você vai receber os lembretes de vencimento neste aparelho.',icon:'icons/icon-192.png',badge:'icons/icon-192.png',tag:'mf-on'});
+    toast('Notificações ativadas neste aparelho');
+  }catch(e){ console.error(e); toast('Não foi possível ativar: '+(e.code||e.message)); }
+  render();
+}
+async function updatePush(who, scope){ const l=pushLocal(); if(!l) return;
+  try{ await setDoc(doc(casa,'devices',l.id),{who,scope},{merge:true}); localStorage.setItem(PUSHKEY_LS,JSON.stringify({...l,who,scope})); toast('Preferência salva'); }catch(e){ writeErr(e); } }
+async function disablePush(){
+  const l=pushLocal();
+  try{ const m=await import('https://www.gstatic.com/firebasejs/12.18.0/firebase-messaging.js'); await m.deleteToken(m.getMessaging(fbApp)); }catch(e){}
+  if(l) deleteDoc(doc(casa,'devices',l.id)).catch(()=>{});
+  localStorage.removeItem(PUSHKEY_LS); toast('Notificações desativadas neste aparelho'); render();
+}
+
+/* ---------- Contas vencidas: aviso ao abrir o app ---------- */
+function overdueItems(){ const t=today(), TM=t.slice(0,7), seen=new Set(), out=[];
+  [-3,-2,-1,0].forEach(o=>dueItems(madd(TM,o)).forEach(x=>{ const key=x.kind+(x.o?x.o.id:x.card+x.who)+x.D; if(seen.has(key)) return; seen.add(key);
+    if(!x.paid && x.due<t) out.push(x); }));
+  return out.sort((a,b)=>a.due.localeCompare(b.due));
+}
+let overdueNotified=false;
+async function notifyOverdue(){
+  if(overdueNotified || !gotConfig || !loadedCols.has('fixed') || !loadedCols.has('variable')) return;
+  overdueNotified=true;
+  const l=pushLocal(), list=overdueItems().filter(x=>!l||l.scope==='all'||x.who===l.who);
+  if(!list.length || !('Notification' in window) || Notification.permission!=='granted') return;
+  try{ const reg=await navigator.serviceWorker.ready;
+    reg.showNotification(`⚠ ${list.length} conta${list.length>1?'s':''} vencida${list.length>1?'s':''}`,{
+      body:list.slice(0,4).map(x=>`${x.desc} · ${brl(x.value)} (venceu ${dshort(x.due)})`).join('\n')+(list.length>4?`\n+ ${list.length-4} outras`:'')+'\nToque para marcar como pago.',
+      icon:'icons/icon-192.png',badge:'icons/icon-192.png',tag:'mf-vencidas',renotify:true,data:{url:'./?ver=contas'}}); }catch(e){}
 }
 
 /* ---------- Login ---------- */
@@ -939,11 +1000,45 @@ function formTransfer(from){
       toast('Transferência registrada'); close(); render(); }; });
 }
 
+async function fillPushCard(){
+  const box=document.getElementById('pushBody'); if(!box) return;
+  const ok=await checkPush(); if(!document.getElementById('pushBody')) return;
+  const l=pushLocal(), perm=('Notification' in window)?Notification.permission:'default';
+  const sel=(id,cur,opts)=>`<select id="${id}">${opts.map(([v,t])=>`<option value="${v}" ${cur===v?'selected':''}>${esc(t)}</option>`).join('')}</select>`;
+  const whoSel=sel('pWho',(l&&l.who)||'p1',[['p1',pname('p1')],['p2',pname('p2')]]), scopeSel=sel('pScope',(l&&l.scope)||'mine',[['mine','Só as contas de quem usa este aparelho'],['all','Todas as contas da casa']]);
+  let h=`<p class="muted" style="margin-top:0;font-size:.85rem">Lembretes das contas <b>ainda não pagas</b>: 1 dia antes (9h) e no dia do vencimento (9h, 14h e 20h). Contas vencidas aparecem ao abrir o app.</p>`;
+  if(!ok) h+=`<p class="neg" style="margin:0">Este aparelho/navegador não aceita notificações. No Android, use o app instalado pelo Chrome.</p>`;
+  else if(!db.pushKey) h+=`<p style="margin:0 0 8px;font-size:.9rem">Falta configurar a <b>chave Web Push</b> do Firebase (passo a passo no guia que te mandei):</p>
+      <div class="addline" style="margin-top:0"><input id="pKey" placeholder="Cole a chave aqui (começa com B…)"><button id="pKeySave">Salvar</button></div>`;
+  else if(l && perm==='granted') h+=`<p class="pos" style="margin:0 0 10px;font-weight:600">✓ Ativas neste aparelho</p>
+      <div class="f2"><label class="f">Quem usa este aparelho${whoSel}</label><label class="f">Avisar sobre${scopeSel}</label></div>
+      <div class="actions"><button class="btn" id="pOff">Desativar</button><button class="btn primary" id="pTest">Testar aqui</button></div>`;
+  else h+=`<div class="f2"><label class="f">Quem usa este aparelho${whoSel}</label><label class="f">Avisar sobre${scopeSel}</label></div>
+      ${perm==='denied'?'<p class="neg" style="font-size:.85rem">As notificações estão bloqueadas para este app. Libere em Configurações do celular → Apps → Minhas Finanças → Notificações.</p>':''}
+      <button class="btn primary" style="width:100%" id="pOn">Ativar notificações neste aparelho</button>`;
+  if(db.pushKey) h+=`<button class="link" id="pKeyEdit" style="font-size:.8rem">alterar chave Web Push</button>`;
+  box.innerHTML=h;
+  const $=id=>document.getElementById(id);
+  if($('pKeySave')) $('pKeySave').onclick=()=>{ const v=$('pKey').value.trim(); if(v.length<60){ toast('Essa chave parece incompleta'); return; } db.pushKey=v; putConfig(); toast('Chave salva'); fillPushCard(); };
+  if($('pKeyEdit')) $('pKeyEdit').onclick=()=>{ const v=prompt('Chave Web Push (VAPID) do Firebase:',db.pushKey); if(v===null) return; db.pushKey=v.trim(); putConfig(); fillPushCard(); };
+  if($('pOn')) $('pOn').onclick=()=>enablePush($('pWho').value,$('pScope').value);
+  if($('pOff')) $('pOff').onclick=()=>disablePush();
+  if($('pTest')) $('pTest').onclick=async()=>{ const reg=await navigator.serviceWorker.ready; reg.showNotification('Teste ✓',{body:'É assim que os lembretes vão aparecer.',icon:'icons/icon-192.png',badge:'icons/icon-192.png',tag:'mf-teste',data:{url:'./?ver=contas'}}); };
+  if(l && $('pWho')) ['pWho','pScope'].forEach(id=>$(id).addEventListener('change',()=>updatePush($('pWho').value,$('pScope').value)));
+}
+function overdueBanner(){
+  const list=overdueItems(); if(!list.length) return '';
+  return `<div class="card odue" data-goto="contas" style="cursor:pointer">
+    <div class="row"><b>⚠ ${list.length} conta${list.length>1?'s':''} vencida${list.length>1?'s':''} sem pagamento</b><b>${brl(list.reduce((a,x)=>a+x.value,0))}</b></div>
+    ${list.slice(0,4).map(x=>`<div class="sumline"><span>${esc(x.desc)} <span class="muted">· venceu ${dshort(x.due)}</span></span><span>${brl(x.value)}</span></div>`).join('')}
+    ${list.length>4?`<div class="muted" style="font-size:.85rem">+ ${list.length-4} outras</div>`:''}
+    <div style="font-size:.85rem;margin-top:6px;font-weight:600">Toque para ver e marcar como pago ›</div></div>`;
+}
 function renderResumo(){
   const tracked=['p1','p2'].filter(w=>tracks(w)&&paysOf(w).length);
   if(tracked.length && !tracked.includes(pWho)) pWho=tracked[0];
   const s=summary(month);
-  let html='';
+  let html=overdueBanner();
   if(tracked.length){
     if(tracked.length>1) html+=segHTML(tracked.map(w=>[w,pname(w)]),pWho,'pwho');
     const sn=spendNow(pWho);
@@ -1191,6 +1286,7 @@ function renderConfig(){
     </div>
     <div class="card"><h2>Categorias</h2><div id="cats">${db.categories.map((c,i)=>`<div class="listedit"><span>${esc(c)}</span><button data-delcat="${i}" aria-label="Remover">✕</button></div>`).join('')}</div>
       <div class="addline"><input id="newcat" placeholder="Nova categoria"><button id="addcat">Adicionar</button></div></div>
+    <div class="card" id="pushCard"><h2>Notificações</h2><div id="pushBody"><p class="muted" style="margin:0">Verificando…</p></div></div>
     <div class="card"><h2>App do ateliê</h2>
       <label style="display:flex;gap:10px;align-items:center;font-weight:600"><input type="checkbox" id="atOn" ${db.atelie&&db.atelie.on?'checked':''} style="width:22px;height:22px"> Trazer os pagamentos da Detalhes Artesanais</label>
       <p class="muted" style="margin:6px 0 10px;font-size:.85rem">Cada pagamento registrado num pedido do app do ateliê (sinal ou "Marcar como pago") entra aqui como receita na categoria Detalhes Artesanais. Use a mesma conta Google nos dois apps.</p>
@@ -1256,6 +1352,7 @@ function renderConfig(){
   if(oldBtn) oldBtn.onclick=()=>{ let d; try{ d=JSON.parse(localStorage.getItem(OLDKEY)); }catch(e){}
     if(!d) return; toast('Enviando…');
     importAll(d,false).then(()=>{ localStorage.setItem(OLDKEY+'-enviado',localStorage.getItem(OLDKEY)); localStorage.removeItem(OLDKEY); toast('Dados enviados para a nuvem'); render(); }).catch(writeErr); };
+  fillPushCard();
   const atSave=()=>{ db.atelie={on:document.getElementById('atOn').checked, bank:document.getElementById('atBank').value||null, who:document.getElementById('atWho').value}; putConfig(); startAtelie(); scheduleAtelie(); render(); };
   ['atOn','atBank','atWho'].forEach(id=>document.getElementById(id).addEventListener('change',atSave));
   document.getElementById('lockCfg').onclick=()=>formLock();
