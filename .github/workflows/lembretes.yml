@@ -1,0 +1,30 @@
+name: Lembretes de contas
+
+on:
+  schedule:
+    - cron: '0 12 * * *'   # 9h em Brasília: vence hoje + vence amanhã
+    - cron: '0 17 * * *'   # 14h: lembrete do que vence hoje
+    - cron: '0 23 * * *'   # 20h: último lembrete do dia
+  workflow_dispatch:        # botão "Run workflow" para testar
+    inputs:
+      slot:
+        description: 'teste, manha, tarde ou noite'
+        required: true
+        default: 'teste'
+
+jobs:
+  enviar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Instalar o Firebase Admin
+        run: npm install firebase-admin@13 --no-save --no-audit --no-fund
+      - name: Enviar lembretes
+        run: node scripts/lembretes.mjs
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          SLOT: ${{ github.event_name == 'workflow_dispatch' && inputs.slot || (github.event.schedule == '0 12 * * *' && 'manha') || (github.event.schedule == '0 17 * * *' && 'tarde') || 'noite' }}
