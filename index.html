@@ -150,6 +150,7 @@
   .sumline.total{font-weight:700;font-size:1rem;border-top:1px solid var(--line);margin-top:6px;padding-top:8px}
   .chip.card{background:var(--p2-soft);color:var(--p2)}
   .toast{position:fixed;left:50%;bottom:calc(150px + var(--safe-b));transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:20px;font-size:.9rem;z-index:30}
+.pdate{font-size:.8rem;color:#5E6B66;margin-top:3px;white-space:nowrap}
 </style>
 </head>
 <body>
@@ -1260,7 +1261,7 @@ function renderCartao(){
     + `<div class="card">${items.length?items.map(p=>`
       <div class="item" data-edit="card:${p.id}">
         <div class="main"><div class="title">${esc(p.desc)}</div>
-          <div class="sub"><span class="chip ${p.owner}">${esc(pname(p.owner))}</span>${esc(p.card)} · ${esc(p.cat)}</div>${p.obs?`<div class="obs">${esc(p.obs)}</div>`:''}</div>
+          <div class="sub"><span class="chip ${p.owner}">${esc(pname(p.owner))}</span>${esc(p.card)} · ${esc(p.cat)}</div>${p.date?`<div class="pdate">Compra: ${p.date.slice(8,10)}/${p.date.slice(5,7)}/${p.date.slice(0,4)}</div>`:''}${p.obs?`<div class="obs">${esc(p.obs)}</div>`:''}</div>
         <div class="val">${brl(p.inst)}<small>${p.idx?`parcela ${p.idx}/${p.n}`:(mdiff(p.first,month)<0?`começa ${mshort(p.first)}`:`terminou ${mshort(madd(p.first,p.n-1))}`)} · total ${brl(p.inst*p.n)}</small></div>
       </div>`).join(''):'<div class="empty">Nenhuma compra aqui. Toque em + para adicionar.</div>'}</div>`;
 }
