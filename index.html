@@ -199,7 +199,7 @@ let fs;
 try { fs = initializeFirestore(fbApp, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) }); }
 catch(e) { fs = initializeFirestore(fbApp, {}); }
 const casa = doc(fs, 'casas', 'principal');
-const COLS = ['fixed','variable','purchases','receitas','savings','odlog','banklog','transfers'];
+const COLS = ['fixed','variable','purchases','receitas','savings','odlog','banklog','transfers','ticketlog'];
 
 /* ---------- Dados ---------- */
 const OLDKEY = 'financas-casa-v1';
@@ -216,6 +216,9 @@ const DEFAULT = {
   boxes: ['Poupança','Caixinha Nubank','Cofrinho Mercado Pago'],
   pushKey: '',   // chave pública "Web Push" (VAPID) do Firebase Cloud Messaging
   atelie: {on:false, bank:null, who:'p1'}, // pagamentos do app Detalhes Artesanais viram receitas
+  compras: {on:false, who:'p1', bank:null, card:null, cardP2:null}, // totais do app ListaCerta viram despesas
+  ticketCfg: {on:false, credit:0, day:1, since:null, vals:{}}, // cartão Ticket (benefício): crédito mensal e saldo
+  ticketlog: [], // Ticket: {id, date, desc, value, kind:'gasto'|'ajuste'}
   banks: [],    // [{id, name, who, limit (cheque especial), rate (% ao mês), since}]
   banklog: [],  // saldo conferido no extrato: {id, bank, at:'YYYY-MM-DDTHH:MM', balance}
   transfers: [],// {id, from, to, value, at, obs}
@@ -236,7 +239,7 @@ const clean = o => JSON.parse(JSON.stringify(o));
 const cpId = k => encodeURIComponent(k).replace(/\./g,'%2E');
 function putItem(col,o){ setDoc(doc(casa,col,o.id), clean(o)).catch(writeErr); }
 function delItem(col,id){ deleteDoc(doc(casa,col,id)).catch(writeErr); }
-function putConfig(){ setDoc(casa, clean({people:db.people,categories:db.categories,cards:db.cards,income:db.income,cardInfo:db.cardInfo,incomeCats:db.incomeCats,boxes:db.boxes,budget:db.budget,od:db.od,banks:db.banks,atelie:db.atelie,pushKey:db.pushKey||''}), {merge:true}).catch(writeErr); }
+function putConfig(){ setDoc(casa, clean({people:db.people,categories:db.categories,cards:db.cards,income:db.income,cardInfo:db.cardInfo,incomeCats:db.incomeCats,boxes:db.boxes,budget:db.budget,od:db.od,banks:db.banks,atelie:db.atelie,compras:db.compras,ticketCfg:db.ticketCfg,pushKey:db.pushKey||''}), {merge:true}).catch(writeErr); }
 function setIncome(k,v){ const r=doc(casa,'income',cpId(k)); (v!=null?setDoc(r,{k,v}):deleteDoc(r)).catch(writeErr); }
 const cpDoc = (k,v) => { const o=cpObj(v); return o ? {k, at:o.at, pay:clean(o)} : {k, at:v}; };
 function setCardPaid(k,v){ const r=doc(casa,'cardPaid',cpId(k)); (v?setDoc(r,cpDoc(k,v)):deleteDoc(r)).catch(writeErr); }
@@ -255,7 +258,7 @@ async function importAll(d, replace){
     categories:replace?(d.categories||db.categories):[...new Set([...db.categories,...(d.categories||[])])],
     cards:replace?(d.cards||db.cards):[...new Set([...db.cards,...(d.cards||[])])],
     income:d.income||db.income, cardInfo:{...db.cardInfo,...(d.cardInfo||{})},
-    incomeCats:[...new Set([...(db.incomeCats||[]),...(d.incomeCats||[])])], boxes:[...new Set([...(db.boxes||[]),...(d.boxes||[])])], budget:d.budget||db.budget, od:d.od||db.od, banks:d.banks||db.banks, atelie:d.atelie||db.atelie };
+    incomeCats:[...new Set([...(db.incomeCats||[]),...(d.incomeCats||[])])], boxes:[...new Set([...(db.boxes||[]),...(d.boxes||[])])], budget:d.budget||db.budget, od:d.od||db.od, banks:d.banks||db.banks, atelie:d.atelie||db.atelie, compras:d.compras||db.compras, ticketCfg:d.ticketCfg||db.ticketCfg };
   ops.push([casa,clean(cfg)]);
   await bulk(ops);
 }
@@ -283,22 +286,22 @@ let renderPending=false;
 const typing=()=>{ const a=document.activeElement; return a && view && view.contains(a) && (a.tagName==='INPUT'||a.tagName==='SELECT'); };
 const scheduleRender=()=>{ clearTimeout(rTimer); rTimer=setTimeout(()=>{ if(!gotConfig) return; hideAuth(); setTimeout(notifyOverdue,1500); if(typing()){ renderPending=true; return; } render(); },30); };
 document.addEventListener('focusout',()=>setTimeout(()=>{ if(renderPending && !typing()){ renderPending=false; render(); } },60));
-function stopSync(){ stopAtelie(); overdueNotified=false; unsubs.forEach(u=>u()); unsubs=[]; gotConfig=false; loadedCols=new Set(); odMigrated=false; db=structuredClone(DEFAULT); }
+function stopSync(){ stopAtelie(); stopCompras(); overdueNotified=false; unsubs.forEach(u=>u()); unsubs=[]; gotConfig=false; loadedCols=new Set(); odMigrated=false; db=structuredClone(DEFAULT); }
 function syncErr(e){ console.error(e); if(e.code==='permission-denied') showAuth('denied'); else toast('Erro de sincronização: '+(e.code||e.message)); }
 function startSync(){
   stopSync();
   unsubs.push(onSnapshot(casa, s=>{
     const d=s.data();
-    if(d){ ['people','categories','cards','income','cardInfo','incomeCats','boxes','budget','od','banks','atelie','pushKey'].forEach(k=>{ if(d[k]) db[k]=d[k]; }); }
+    if(d){ ['people','categories','cards','income','cardInfo','incomeCats','boxes','budget','od','banks','atelie','compras','ticketCfg','pushKey'].forEach(k=>{ if(d[k]) db[k]=d[k]; }); }
     else if(!s.metadata.fromCache){ putConfig(); }
-    startAtelie();
+    startAtelie(); startCompras();
     gotConfig=true; migrateOD(); scheduleRender();
     if(!quickDone && new URLSearchParams(location.search).get('ver')==='contas'){ quickDone=true; history.replaceState(null,'',location.pathname);
       setTimeout(()=>{ tab='contas'; month=today().slice(0,7); cView='list'; render(); },120); }
     if(!quickDone && new URLSearchParams(location.search).get('nova')==='despesa'){ quickDone=true; history.replaceState(null,'',location.pathname);
       setTimeout(()=>{ tab='resumo'; render(); formConta('var'); },120); }
   }, syncErr));
-  COLS.forEach(c=>unsubs.push(onSnapshot(collection(casa,c), s=>{ db[c]=s.docs.map(d=>({...d.data(), id:d.id})); loadedCols.add(c); migrateOD(); if(c==='receitas') scheduleAtelie(); scheduleRender(); }, syncErr)));
+  COLS.forEach(c=>unsubs.push(onSnapshot(collection(casa,c), s=>{ db[c]=s.docs.map(d=>({...d.data(), id:d.id})); loadedCols.add(c); migrateOD(); if(c==='receitas') scheduleAtelie(); if(c==='variable'||c==='purchases') scheduleCompras(); scheduleRender(); }, syncErr)));
   unsubs.push(onSnapshot(collection(casa,'income'), s=>{ db.incomeMonth=Object.fromEntries(s.docs.map(d=>[d.data().k,d.data().v])); scheduleRender(); }, syncErr));
   unsubs.push(onSnapshot(collection(casa,'cardPaid'), s=>{ db.cardPaid=Object.fromEntries(s.docs.map(d=>{ const x=d.data(); return [x.k, x.pay?{...x.pay,at:x.at}:x.at]; })); scheduleRender(); }, syncErr));
 }
@@ -343,6 +346,139 @@ async function syncAtelie(){
   atStatus = n ? `${n} pagamento${n>1?'s':''} do ateliê sincronizado${n>1?'s':''}.` : 'Conectado. Nenhum pagamento registrado no ateliê ainda.';
   if(ops.length){ try{ await bulk(ops); }catch(e){ writeErr(e); } }
   scheduleRender();
+}
+
+
+/* ---------- App ListaCerta (lista de compras) ----------
+   Cada compra fechada no caixa do ListaCerta fica em integracaoCompras/{id} → {tipo:'compra', data, forma, valor, parcelas, local}.
+   Débito vira despesa variável (já paga), Crédito e Cartão do André viram compra no cartão (com parcelas),
+   Ticket desconta do saldo do Ticket. Ids fixos "lc-<id da compra>": sempre espelham o ListaCerta. */
+const LC_CAT='Mercado';
+let lcUnsub=null, lcData=null, lcStatus='', lcTimer=null;
+function stopCompras(){ if(lcUnsub) lcUnsub(); lcUnsub=null; lcData=null; }
+function startCompras(){
+  if(lcUnsub || !auth.currentUser) { scheduleCompras(); return; }
+  lcStatus='Conectando ao ListaCerta…';
+  lcUnsub=onSnapshot(collection(fs,'integracaoCompras'), s=>{ lcData=s.docs.map(d=>({...d.data(),id:d.id})).filter(x=>x&&x.tipo==='compra'&&x.data&&x.forma); scheduleCompras(); scheduleRender(); },
+    err=>{ console.warn(err); lcData=null; lcStatus = err.code==='permission-denied' ? 'Sem permissão para ler o ListaCerta: confira as regras do Firebase (coleção integracaoCompras).' : 'Erro ao ler o ListaCerta: '+(err.code||err.message); scheduleRender(); });
+}
+function scheduleCompras(){ clearTimeout(lcTimer); lcTimer=setTimeout(syncCompras,400); }
+const lcDate = x => x.data;
+const lcLabel = x => 'Mercado'+(x.local?' '+x.local:'')+' '+dshort(x.data)+' (ListaCerta)';
+const LC_OBS = 'Lançado automaticamente pelo ListaCerta';
+function comprasDesired(){
+  const cfg=db.compras||{}, v={}, p={};
+  if(!cfg.on) return {v,p};
+  (lcData||[]).forEach(x=>{ const val=Math.round(num(x.valor)*100)/100; if(!val) return;
+    const date=lcDate(x), id='lc-'+x.id, who=cfg.who||'p1', n=Math.max(1,parseInt(x.parcelas)||1), inst=Math.round(val/n*100)/100;
+    if(x.forma==='debito') v[id]={id,src:'listacerta',desc:lcLabel(x),cat:LC_CAT,value:val,payer:who,date,due:date,method:'debito',bank:cfg.bank||null,payWith:null,obs:LC_OBS};
+    if(x.forma==='credito' && cfg.card) p[id]={id,src:'listacerta',date,card:cfg.card,desc:lcLabel(x),cat:LC_CAT,owner:who,n,inst,first:suggestFirst(cfg.card,date),obs:LC_OBS};
+    if(x.forma==='andre' && cfg.cardP2) p[id]={id,src:'listacerta',date,card:cfg.cardP2,desc:lcLabel(x),cat:LC_CAT,owner:'p2',n,inst,first:suggestFirst(cfg.cardP2,date),obs:LC_OBS};
+  });
+  return {v,p};
+}
+async function syncCompras(){
+  if(!gotConfig || lcData===null || !loadedCols.has('variable') || !loadedCols.has('purchases')) return;
+  const {v,p}=comprasDesired(), ops=[];
+  const FV=['desc','cat','value','payer','date','due','bank','method'], FP=['date','card','desc','cat','owner','n','inst','first'];
+  const same=(a,b,f)=>f.every(k=>(a[k]??null)===(b[k]??null));
+  const hv=Object.fromEntries(db.variable.filter(x=>x.src==='listacerta').map(x=>[x.id,x]));
+  const hp=Object.fromEntries(db.purchases.filter(x=>x.src==='listacerta').map(x=>[x.id,x]));
+  Object.values(v).forEach(x=>{ const h=hv[x.id];
+    if(!h) ops.push([doc(casa,'variable',x.id),clean({...x,paid:x.date+'T12:00:00'})]);   // débito: já sai pago
+    else if(!same(x,h,FV)) ops.push([doc(casa,'variable',x.id),clean({...h,...x,paid:h.paid})]); });
+  Object.keys(hv).forEach(id=>{ if(!v[id]) ops.push([doc(casa,'variable',id),null]); });
+  Object.values(p).forEach(x=>{ const h=hp[x.id]; if(!h||!same(x,h,FP)) ops.push([doc(casa,'purchases',x.id),clean(x)]); });
+  Object.keys(hp).forEach(id=>{ if(!p[id]) ops.push([doc(casa,'purchases',id),null]); });
+  if((db.compras&&db.compras.on) && !db.categories.includes(LC_CAT)){ db.categories=[...db.categories,LC_CAT]; putConfig(); }
+  const n=(lcData||[]).length;
+  lcStatus = n ? `Conectado: ${n} compra${n>1?'s':''} recebida${n>1?'s':''} do ListaCerta.` : 'Conectado. Nenhuma compra fechada no ListaCerta ainda.';
+  if(ops.length){ try{ await bulk(ops); }catch(e){ writeErr(e); } }
+  scheduleRender();
+}
+function lcInfo(o){
+  openSheet(`<h3>${esc(o.desc)}</h3>
+    <div class="big">${brl(o.value!=null?o.value:o.inst*o.n)}</div>${o.n>1?`<p class="muted" style="margin-top:0">${o.n}× de ${brl(o.inst)}</p>`:''}
+    <div class="sumline"><span>Data</span><span>${dlabel(o.date)}</span></div>
+    ${o.card?`<div class="sumline"><span>Cartão</span><span>${esc(o.card)} · ${esc(pname(o.owner))}</span></div><div class="sumline"><span>Fatura</span><span>${esc(mlabel(o.first))}</span></div>`
+      :`<div class="sumline"><span>Banco</span><span>${esc(bankName(o.bank)||'não informado')}</span></div>`}
+    <p class="hint" style="margin-top:12px">Esta compra vem do ListaCerta (valor pago no caixa). Para mudar, toque na compra fechada no ListaCerta e edite ou reabra: aqui atualiza sozinho. Banco e cartões você escolhe em Ajustes → ListaCerta.</p>
+    <div class="actions"><a class="btn primary" style="text-align:center;text-decoration:none" href="../listacerta/" target="_blank" rel="noopener">Abrir o ListaCerta</a><button class="btn" id="cancel">Fechar</button></div>`,
+  (ov,close)=>{ ov.querySelector('#cancel').onclick=close; });
+}
+
+/* ---------- Ticket (cartão benefício) ----------
+   Saldo = créditos mensais + ajustes (conferência com o app do Ticket) − gastos (ListaCerta + lançados aqui).
+   Não entra no saldo dos salários: é um dinheiro à parte. O que sobra passa para o mês seguinte. */
+const tCfg = () => db.ticketCfg || {on:false,credit:0,day:1,since:null,vals:{}};
+const tCredit = k => { const c=tCfg(); return (c.vals&&c.vals[k]!=null) ? c.vals[k] : (c.credit||0); };
+function ticketMoves(){
+  const c=tCfg(), out=[]; if(!c.on||!c.since) return out;
+  monthsBetween(c.since, madd(today().slice(0,7),12)).forEach(k=>{ const v=tCredit(k);
+    if(v) out.push({date:k+'-'+pad2(Math.min(c.day||1,lastDay(k))),value:v,desc:'Crédito do mês',kind:'credito',k}); });
+  (lcData||[]).filter(x=>x.forma==='ticket' && x.data.slice(0,7)>=c.since).forEach(x=>{ const v=Math.round(num(x.valor)*100)/100;
+    if(v) out.push({date:lcDate(x),value:-v,desc:lcLabel(x),kind:'lc'}); });
+  (db.ticketlog||[]).forEach(x=>out.push({date:x.date,value:x.kind==='ajuste'?x.value:-x.value,desc:x.desc||(x.kind==='ajuste'?'Ajuste de saldo':'Gasto'),kind:x.kind,id:x.id}));
+  return out.sort((a,b)=>a.date.localeCompare(b.date));
+}
+const ticketBal = d => Math.round(ticketMoves().filter(m=>m.date<=d).reduce((a,m)=>a+m.value,0)*100)/100;
+function ticketMonth(M){
+  const mv=ticketMoves().filter(m=>m.date.slice(0,7)===M), sum=f=>Math.round(mv.filter(f).reduce((a,m)=>a+m.value,0)*100)/100;
+  return {mv, ini:ticketBal(addDays(M+'-01',-1)), cred:sum(m=>m.kind==='credito'), lc:-sum(m=>m.kind==='lc'), gasto:-sum(m=>m.kind==='gasto'),
+    aj:sum(m=>m.kind==='ajuste'), fim:ticketBal(M+'-'+pad2(lastDay(M)))};
+}
+function ticketHTML(){
+  const c=tCfg(); if(!c.on) return '';
+  const t=today(), M=month, cur=M===t.slice(0,7), tm=ticketMonth(M), now=ticketBal(t);
+  return `<div class="card" data-ticket="sheet" style="cursor:pointer"><h2>${icon('wallet')}Ticket<span class="muted" style="margin-left:auto;font-weight:400;font-size:.85rem">detalhes ›</span></h2>
+    ${cur?`<div class="muted">Saldo agora</div><div class="big ${now<0?'neg':'pos'}">${brl(now)}</div>`:''}
+    <div class="sumline"><span>Sobra do mês anterior</span><span class="${tm.ini<0?'neg':''}">${brl(tm.ini)}</span></div>
+    <div class="sumline"><span>Crédito de ${esc(mlabel(M).toLowerCase())}</span><span class="pos">+ ${brl(tm.cred)}</span></div>
+    ${tm.lc?`<div class="sumline"><span>Mercado (ListaCerta)</span><span>− ${brl(tm.lc)}</span></div>`:''}
+    ${tm.gasto?`<div class="sumline"><span>Outros gastos</span><span>− ${brl(tm.gasto)}</span></div>`:''}
+    ${tm.aj?`<div class="sumline muted"><span>Ajustes de saldo</span><span>${tm.aj>0?'+ ':'− '}${brl(Math.abs(tm.aj))}</span></div>`:''}
+    <div class="sumline total"><span>${cur?'Sobra prevista no fim do mês':'Sobra no fim do mês'}</span><span class="${tm.fim<0?'neg':'pos'}">${brl(tm.fim)}</span></div>
+    <div class="actions" style="margin-top:10px"><button class="btn" data-ticket="conferir">Conferir saldo</button><button class="btn primary" data-ticket="gasto">+ Gasto</button></div></div>`;
+}
+function ticketSheet(){
+  const M=month, tm=ticketMonth(M);
+  openSheet(`<h3>Ticket · ${esc(mlabel(M))}</h3>
+    <div class="sumline"><span>Sobra do mês anterior</span><span>${brl(tm.ini)}</span></div>
+    ${tm.mv.length?tm.mv.map(m=>`<div class="sumline"><span>${dshort(m.date)} · ${esc(m.desc)}${m.kind==='credito'?` <button class="link" style="margin:0;font-size:.8rem" data-tkcred="${m.k}">alterar</button>`:''}${m.id?` <button class="link" style="margin:0;font-size:.8rem;color:var(--danger)" data-tkdel="${m.id}">excluir</button>`:''}</span><span class="${m.value>0?'pos':''}" style="white-space:nowrap">${m.value>0?'+':'−'} ${brl(Math.abs(m.value))}</span></div>`).join(''):'<p class="muted">Nenhum movimento neste mês.</p>'}
+    <div class="sumline total"><span>Sobra no fim do mês</span><span class="${tm.fim<0?'neg':'pos'}">${brl(tm.fim)}</span></div>
+    ${tm.mv.some(m=>m.kind==='credito')?'':`<button class="link" data-tkcred="${M}">Informar o crédito deste mês</button>`}
+    <p class="hint" style="margin-top:10px">O mercado entra sozinho pelo ListaCerta (compras pagas com Ticket). Use "+ Gasto" para o que não passou pela lista (padaria, restaurante…).</p>
+    <div class="actions" style="margin-top:12px"><button class="btn" id="conf">Conferir saldo</button><button class="btn" id="cancel">Fechar</button><button class="btn primary" id="gasto">+ Gasto</button></div>`,
+  (ov,close)=>{ const $=id=>ov.querySelector('#'+id); $('cancel').onclick=close;
+    $('conf').onclick=()=>{ close(); ticketConferir(); }; $('gasto').onclick=()=>{ close(); formTicketGasto(); };
+    ov.querySelectorAll('[data-tkdel]').forEach(b=>b.onclick=()=>{ if(!confirm('Excluir este lançamento do Ticket?')) return;
+      const id=b.dataset.tkdel; db.ticketlog=(db.ticketlog||[]).filter(x=>x.id!==id); delItem('ticketlog',id); close(); render(); ticketSheet(); });
+    ov.querySelectorAll('[data-tkcred]').forEach(b=>b.onclick=()=>{ const k=b.dataset.tkcred;
+      const ans=prompt(`Crédito do Ticket em ${mlabel(k).toLowerCase()} (R$).\nDeixe vazio para usar o valor padrão (${brl(tCfg().credit||0)}).`, fmtIn(tCredit(k)));
+      if(ans===null) return; const c={...tCfg()}; c.vals={...(c.vals||{})}; if(ans.trim()==='') delete c.vals[k]; else c.vals[k]=num(ans);
+      db.ticketCfg=c; putConfig(); close(); render(); ticketSheet(); }); });
+}
+function formTicketGasto(){
+  openSheet(`<h3>Gasto no Ticket</h3>
+    <label class="f">Descrição<input id="desc" placeholder="Ex.: Padaria, Restaurante"></label>
+    <div class="f2"><label class="f">Valor (R$)<input id="value" inputmode="decimal" placeholder="0,00"></label>
+      <label class="f">Data<input id="date" type="date" value="${defaultDate()}"></label></div>
+    <p class="hint">Saldo do Ticket agora: ${brl(ticketBal(today()))}. Compras do mercado lançadas no ListaCerta já entram sozinhas.</p>
+    <div class="actions"><button class="btn" id="cancel">Cancelar</button><button class="btn primary" id="ok">Salvar</button></div>`,
+  (ov,close)=>{ const $=id=>ov.querySelector('#'+id); $('cancel').onclick=close;
+    $('ok').onclick=()=>{ const value=num($('value').value); if(!value){ toast('Informe o valor'); return; }
+      const x={id:uid(),kind:'gasto',desc:$('desc').value.trim()||'Gasto',value,date:$('date').value||today()};
+      db.ticketlog=db.ticketlog||[]; db.ticketlog.push(x); putItem('ticketlog',x); toast('Gasto lançado no Ticket'); close(); render(); };
+    setTimeout(()=>$('desc').focus(),50); });
+}
+function ticketConferir(){
+  const cur=ticketBal(today());
+  const ans=prompt(`Saldo que aparece agora no app do Ticket (R$).\nPelo Finanças, o saldo seria ${brl(cur)}.`, '');
+  if(ans===null||ans.trim()==='') return;
+  const diff=Math.round((num(ans)-cur)*100)/100;
+  if(!diff){ toast('Saldo confere ✓'); return; }
+  const x={id:uid(),kind:'ajuste',desc:'Ajuste (conferência com o app do Ticket)',value:diff,date:today()};
+  db.ticketlog=db.ticketlog||[]; db.ticketlog.push(x); putItem('ticketlog',x); toast('Saldo ajustado'); render();
 }
 
 /* ---------- Notificações (push via Firebase Cloud Messaging) ----------
@@ -1097,6 +1233,7 @@ function renderResumo(){
     ${up.length?`<div class="sumline total"><span>Total</span><span>${brl(up.reduce((a,x)=>a+x.value,0))}</span></div>`:''}</div>`;
   // bancos (inclui cheque especial)
   html+=banksHTML();
+  html+=ticketHTML();
   // orçamento
   html+=budgetHTML(tracked.length?pWho:'p1', month);
   // caixinhas
@@ -1304,6 +1441,26 @@ function renderConfig(){
       <div class="f2"><label class="f">Cai no banco<select id="atBank">${bankOpts(db.atelie&&db.atelie.bank)}</select></label>
         <label class="f">De quem é<select id="atWho"><option value="p1" ${(db.atelie&&db.atelie.who)!=='p2'?'selected':''}>${esc(pname('p1'))}</option><option value="p2" ${(db.atelie&&db.atelie.who)==='p2'?'selected':''}>${esc(pname('p2'))}</option></select></label></div>
       ${db.atelie&&db.atelie.on?`<p class="${/Sem permissão|Erro/.test(atStatus)?'neg':'muted'}" style="margin:0;font-size:.85rem">${esc(atStatus||'')}</p>`:''}</div>
+    <div class="card"><h2>ListaCerta (lista de compras)</h2>
+      <label style="display:flex;gap:10px;align-items:center;font-weight:600"><input type="checkbox" id="lcOn" ${db.compras&&db.compras.on?'checked':''} style="width:22px;height:22px"> Trazer as compras do ListaCerta</label>
+      <p class="muted" style="margin:6px 0 10px;font-size:.85rem">Cada compra fechada no caixa do ListaCerta vira um lançamento aqui, com o valor pago, na categoria Mercado. Use a mesma conta Google nos dois apps.</p>
+      <label class="f">Quem faz as compras (débito e crédito)<select id="lcWho"><option value="p1" ${(db.compras&&db.compras.who)!=='p2'?'selected':''}>${esc(pname('p1'))}</option><option value="p2" ${(db.compras&&db.compras.who)==='p2'?'selected':''}>${esc(pname('p2'))}</option></select></label>
+      <label class="f">Débito sai do banco<select id="lcBank">${bankOpts(db.compras&&db.compras.bank)}</select></label>
+      <div class="f2"><label class="f">Crédito vai para o cartão<select id="lcCard"><option value="">— não lançar —</option>${db.cards.map(c=>`<option ${db.compras&&db.compras.card===c?'selected':''}>${esc(c)}</option>`).join('')}</select></label>
+        <label class="f">"Cartão ${esc(pname('p2'))}" vai para<select id="lcCardP2"><option value="">— não lançar —</option>${db.cards.map(c=>`<option ${db.compras&&db.compras.cardP2===c?'selected':''}>${esc(c)}</option>`).join('')}</select></label></div>
+      <p class="hint">Débito: entra como despesa variável já paga. Crédito: entra como compra no cartão, com as parcelas informadas (fatura conforme o fechamento). "Cartão ${esc(pname('p2'))}": compra no cartão, como gasto de ${esc(pname('p2'))}. Ticket: desconta do saldo do Ticket, abaixo.</p>
+      ${db.compras&&db.compras.on?`<p class="${/Sem permissão|Erro/.test(lcStatus)?'neg':'muted'}" style="margin:0;font-size:.85rem">${esc(lcStatus||'')}</p>`:''}</div>
+    <div class="card"><h2>Ticket (benefício)</h2>${(()=>{ const c=tCfg(); return c.on
+      ? `<p class="muted" style="margin-top:0;font-size:.85rem">Saldo agora: <b>${brl(ticketBal(today()))}</b>. O que sobra passa para o mês seguinte. O saldo do Ticket não entra no saldo dos salários.</p>
+        <div class="f2"><label class="f">Crédito por mês (R$)<input id="tkCredit" inputmode="decimal" value="${fmtIn(c.credit)}"></label>
+          <label class="f">Cai todo dia<input id="tkDay" type="number" min="1" max="31" inputmode="numeric" value="${esc(c.day||1)}"></label></div>
+        <p class="hint">Se num mês o valor for diferente, altere direto no card do Ticket (Início → Ticket → alterar).</p>
+        <button class="link" id="tkOff" style="color:var(--danger)">Desativar o Ticket</button>`
+      : `<p class="muted" style="margin-top:0;font-size:.85rem">Acompanhe o saldo do cartão Ticket: crédito do mês, compras do mercado (ListaCerta) e outros gastos, com a sobra passando para o mês seguinte.</p>
+        <div class="f2"><label class="f">Crédito por mês (R$)<input id="tkCredit" inputmode="decimal" placeholder="Ex.: 800,00"></label>
+          <label class="f">Cai todo dia<input id="tkDay" type="number" min="1" max="31" inputmode="numeric" placeholder="Ex.: 5"></label></div>
+        <label class="f">Saldo de hoje no app do Ticket (R$)<input id="tkSaldo" inputmode="decimal" placeholder="Ex.: 312,40"></label>
+        <button class="btn primary" style="width:100%" id="tkOn">Ativar Ticket</button>`; })()}</div>
     <div class="card"><h2>Bancos</h2>
       ${banksOf().map(b=>`<div class="listedit"><span data-bankedit="${b.id}" style="cursor:pointer">${esc(b.name)} <small class="muted">· ${esc(pname(b.who||'p1'))}${b.limit?' · cheque especial '+brl(b.limit):''} ›</small></span></div>`).join('')||'<p class="muted" style="margin-top:0">Cadastre suas contas bancárias (onde cai o salário, onde movimenta no dia a dia, onde cai o INSS…) e o limite do cheque especial de cada uma.</p>'}
       <button class="btn primary" style="width:100%;margin-top:8px" data-banknew="1">+ Adicionar banco</button></div>
@@ -1366,6 +1523,17 @@ function renderConfig(){
   fillPushCard();
   const atSave=()=>{ db.atelie={on:document.getElementById('atOn').checked, bank:document.getElementById('atBank').value||null, who:document.getElementById('atWho').value}; putConfig(); startAtelie(); scheduleAtelie(); render(); };
   ['atOn','atBank','atWho'].forEach(id=>document.getElementById(id).addEventListener('change',atSave));
+  const $c=id=>document.getElementById(id);
+  const lcSave=()=>{ db.compras={on:$c('lcOn').checked, who:$c('lcWho').value, bank:$c('lcBank').value||null, card:$c('lcCard').value||null, cardP2:$c('lcCardP2').value||null}; putConfig(); startCompras(); scheduleCompras(); render(); };
+  ['lcOn','lcWho','lcBank','lcCard','lcCardP2'].forEach(id=>$c(id).addEventListener('change',lcSave));
+  if($c('tkOn')) $c('tkOn').onclick=()=>{ const credit=num($c('tkCredit').value), day=Math.max(1,Math.min(31,parseInt($c('tkDay').value)||1)), saldo=$c('tkSaldo').value.trim();
+    if(!credit){ toast('Informe o crédito mensal do Ticket'); return; } if(saldo===''){ toast('Informe o saldo de hoje (0 se estiver zerado)'); return; }
+    db.ticketCfg={on:true,credit,day,since:today().slice(0,7),vals:{}}; putConfig(); startCompras();
+    const diff=Math.round((num(saldo)-ticketBal(today()))*100)/100;
+    if(diff){ const x={id:uid(),kind:'ajuste',desc:'Saldo inicial',value:diff,date:today()}; db.ticketlog=db.ticketlog||[]; db.ticketlog.push(x); putItem('ticketlog',x); }
+    toast('Ticket ativado'); render(); };
+  if($c('tkOff')) $c('tkOff').onclick=()=>{ if(!confirm('Desativar o Ticket? O histórico continua salvo e volta se você ativar de novo.')) return; db.ticketCfg={...tCfg(),on:false}; putConfig(); render(); };
+  if(tCfg().on) ['tkCredit','tkDay'].forEach(id=>$c(id).addEventListener('change',()=>{ db.ticketCfg={...tCfg(),credit:num($c('tkCredit').value),day:Math.max(1,Math.min(31,parseInt($c('tkDay').value)||1))}; putConfig(); toast('Ticket atualizado'); }));
   document.getElementById('lockCfg').onclick=()=>formLock();
   if(document.getElementById('lockNow')) document.getElementById('lockNow').onclick=()=>showLock();
   document.getElementById('logout').onclick=()=>{ if(confirm('Sair desta conta neste aparelho?')) signOut(auth); };
@@ -1791,10 +1959,11 @@ document.getElementById('next').onclick=()=>{ month=madd(month,1); render(); };
 document.querySelectorAll('nav.tabs button').forEach(b=>b.onclick=()=>{ tab=b.dataset.tab; render(); window.scrollTo(0,0); });
 document.getElementById('fab').onclick=()=>{ tab==='resumo'?formConta('var'):tab==='cartao'?formCompra():tab==='salarios'?chooseAdd():fContas.type==='card'?formCompra():formConta(fContas.type==='fix'?'fix':'var'); };
 view.addEventListener('click',e=>{
-  const t=e.target.closest('[data-bank],[data-banknew],[data-bankedit],[data-transfer],[data-od],[data-odplan],[data-odedit],[data-odnew],[data-cview],[data-cal],[data-budget],[data-sav],[data-box],[data-addsav],[data-delbox],[data-pmonth],[data-gomonth],[data-pwho],[data-pcat],[data-rec],[data-income],[data-goto],[data-cardcfg],[data-cpay],[data-pay],[data-edit],[data-type],[data-who],[data-cwho],[data-ccard],[data-call],[data-delcat],[data-delcard]');
+  const t=e.target.closest('[data-ticket],[data-bank],[data-banknew],[data-bankedit],[data-transfer],[data-od],[data-odplan],[data-odedit],[data-odnew],[data-cview],[data-cal],[data-budget],[data-sav],[data-box],[data-addsav],[data-delbox],[data-pmonth],[data-gomonth],[data-pwho],[data-pcat],[data-rec],[data-income],[data-goto],[data-cardcfg],[data-cpay],[data-pay],[data-edit],[data-type],[data-who],[data-cwho],[data-ccard],[data-call],[data-delcat],[data-delcard]');
   if(!t) return;
   const d=t.dataset;
   const pm=d.pm||month;
+  if(d.ticket){ e.stopPropagation(); d.ticket==='gasto'?formTicketGasto():d.ticket==='conferir'?ticketConferir():ticketSheet(); return; }
   if(d.bank){ bankSheet(d.bank); return; }
   if(d.banknew){ formBank(); return; }
   if(d.bankedit){ formBank(bankById(d.bankedit)); return; }
@@ -1829,6 +1998,7 @@ view.addEventListener('click',e=>{
     else { const v=db.variable.find(x=>x.id===id); v.paid=v.paid?false:nowStamp(); putItem('variable',v); }
     render(); return; }
   if(d.edit){ const [k,id]=d.edit.split(':');
+    { const o=(k==='var'?db.variable:k==='card'?db.purchases:[]).find(x=>x.id===id); if(o&&o.src==='listacerta'){ lcInfo(o); return; } }
     if(k==='fix') formConta('fix',db.fixed.find(x=>x.id===id),pm);
     else if(k==='var') formConta('var',db.variable.find(x=>x.id===id),pm);
     else formCompra(db.purchases.find(x=>x.id===id)); return; }
