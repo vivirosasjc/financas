@@ -217,8 +217,10 @@ const DEFAULT = {
   pushKey: '',   // chave pública "Web Push" (VAPID) do Firebase Cloud Messaging
   atelie: {on:false, bank:null, who:'p1'}, // pagamentos do app Detalhes Artesanais viram receitas
   compras: {on:false, who:'p1', bank:null, card:null, cardP2:null}, // totais do app ListaCerta viram despesas
-  ticketCfg: {on:false, credit:0, day:1, since:null, vals:{}}, // cartão Ticket (benefício): crédito mensal e saldo
-  ticketlog: [], // Ticket: {id, date, desc, value, kind:'gasto'|'ajuste'}
+  ticketCfg: {on:false, credit:0, day:1, since:null, vals:{}}, // (versão anterior: só o Ticket dela; migra para beneficios.p1)
+  beneficios: {}, // (versão anterior: um benefício por pessoa; migra para benCards)
+  benCards: [],   // cartões de benefício: [{id, nome, who, credit (padrão), day, since:'YYYY-MM', ate:'YYYY-MM'|null, vals:{'YYYY-MM':valor}, encerrado}]
+  ticketlog: [], // movimentos dos cartões de benefício: {id, card, date, desc, value, kind:'gasto'|'ajuste'}
   banks: [],    // [{id, name, who, limit (cheque especial), rate (% ao mês), since}]
   banklog: [],  // saldo conferido no extrato: {id, bank, at:'YYYY-MM-DDTHH:MM', balance}
   transfers: [],// {id, from, to, value, at, obs}
@@ -239,7 +241,7 @@ const clean = o => JSON.parse(JSON.stringify(o));
 const cpId = k => encodeURIComponent(k).replace(/\./g,'%2E');
 function putItem(col,o){ setDoc(doc(casa,col,o.id), clean(o)).catch(writeErr); }
 function delItem(col,id){ deleteDoc(doc(casa,col,id)).catch(writeErr); }
-function putConfig(){ setDoc(casa, clean({people:db.people,categories:db.categories,cards:db.cards,income:db.income,cardInfo:db.cardInfo,incomeCats:db.incomeCats,boxes:db.boxes,budget:db.budget,od:db.od,banks:db.banks,atelie:db.atelie,compras:db.compras,ticketCfg:db.ticketCfg,pushKey:db.pushKey||''}), {merge:true}).catch(writeErr); }
+function putConfig(){ setDoc(casa, clean({people:db.people,categories:db.categories,cards:db.cards,income:db.income,cardInfo:db.cardInfo,incomeCats:db.incomeCats,boxes:db.boxes,budget:db.budget,od:db.od,banks:db.banks,atelie:db.atelie,compras:db.compras,ticketCfg:db.ticketCfg,beneficios:db.beneficios||{},benCards:db.benCards||[],pushKey:db.pushKey||''}), {merge:true}).catch(writeErr); }
 function setIncome(k,v){ const r=doc(casa,'income',cpId(k)); (v!=null?setDoc(r,{k,v}):deleteDoc(r)).catch(writeErr); }
 const cpDoc = (k,v) => { const o=cpObj(v); return o ? {k, at:o.at, pay:clean(o)} : {k, at:v}; };
 function setCardPaid(k,v){ const r=doc(casa,'cardPaid',cpId(k)); (v?setDoc(r,cpDoc(k,v)):deleteDoc(r)).catch(writeErr); }
@@ -258,7 +260,7 @@ async function importAll(d, replace){
     categories:replace?(d.categories||db.categories):[...new Set([...db.categories,...(d.categories||[])])],
     cards:replace?(d.cards||db.cards):[...new Set([...db.cards,...(d.cards||[])])],
     income:d.income||db.income, cardInfo:{...db.cardInfo,...(d.cardInfo||{})},
-    incomeCats:[...new Set([...(db.incomeCats||[]),...(d.incomeCats||[])])], boxes:[...new Set([...(db.boxes||[]),...(d.boxes||[])])], budget:d.budget||db.budget, od:d.od||db.od, banks:d.banks||db.banks, atelie:d.atelie||db.atelie, compras:d.compras||db.compras, ticketCfg:d.ticketCfg||db.ticketCfg };
+    incomeCats:[...new Set([...(db.incomeCats||[]),...(d.incomeCats||[])])], boxes:[...new Set([...(db.boxes||[]),...(d.boxes||[])])], budget:d.budget||db.budget, od:d.od||db.od, banks:d.banks||db.banks, atelie:d.atelie||db.atelie, compras:d.compras||db.compras, ticketCfg:d.ticketCfg||db.ticketCfg, beneficios:d.beneficios||db.beneficios, benCards:d.benCards||db.benCards };
   ops.push([casa,clean(cfg)]);
   await bulk(ops);
 }
@@ -286,16 +288,16 @@ let renderPending=false;
 const typing=()=>{ const a=document.activeElement; return a && view && view.contains(a) && (a.tagName==='INPUT'||a.tagName==='SELECT'); };
 const scheduleRender=()=>{ clearTimeout(rTimer); rTimer=setTimeout(()=>{ if(!gotConfig) return; hideAuth(); setTimeout(notifyOverdue,1500); if(typing()){ renderPending=true; return; } render(); },30); };
 document.addEventListener('focusout',()=>setTimeout(()=>{ if(renderPending && !typing()){ renderPending=false; render(); } },60));
-function stopSync(){ stopAtelie(); stopCompras(); overdueNotified=false; unsubs.forEach(u=>u()); unsubs=[]; gotConfig=false; loadedCols=new Set(); odMigrated=false; db=structuredClone(DEFAULT); }
+function stopSync(){ stopAtelie(); stopCompras(); benMigrated=false; overdueNotified=false; unsubs.forEach(u=>u()); unsubs=[]; gotConfig=false; loadedCols=new Set(); odMigrated=false; db=structuredClone(DEFAULT); }
 function syncErr(e){ console.error(e); if(e.code==='permission-denied') showAuth('denied'); else toast('Erro de sincronização: '+(e.code||e.message)); }
 function startSync(){
   stopSync();
   unsubs.push(onSnapshot(casa, s=>{
     const d=s.data();
-    if(d){ ['people','categories','cards','income','cardInfo','incomeCats','boxes','budget','od','banks','atelie','compras','ticketCfg','pushKey'].forEach(k=>{ if(d[k]) db[k]=d[k]; }); }
+    if(d){ ['people','categories','cards','income','cardInfo','incomeCats','boxes','budget','od','banks','atelie','compras','ticketCfg','beneficios','benCards','pushKey'].forEach(k=>{ if(d[k]) db[k]=d[k]; }); }
     else if(!s.metadata.fromCache){ putConfig(); }
     startAtelie(); startCompras();
-    gotConfig=true; migrateOD(); scheduleRender();
+    gotConfig=true; migrateOD(); migrateBen(); scheduleRender();
     if(!quickDone && new URLSearchParams(location.search).get('ver')==='contas'){ quickDone=true; history.replaceState(null,'',location.pathname);
       setTimeout(()=>{ tab='contas'; month=today().slice(0,7); cView='list'; render(); },120); }
     if(!quickDone && new URLSearchParams(location.search).get('nova')==='despesa'){ quickDone=true; history.replaceState(null,'',location.pathname);
@@ -352,7 +354,7 @@ async function syncAtelie(){
 /* ---------- App ListaCerta (lista de compras) ----------
    Cada compra fechada no caixa do ListaCerta fica em integracaoCompras/{id} → {tipo:'compra', data, forma, valor, parcelas, local}.
    Débito vira despesa variável (já paga), Crédito e Cartão do André viram compra no cartão (com parcelas),
-   Ticket desconta do saldo do Ticket. Ids fixos "lc-<id da compra>": sempre espelham o ListaCerta. */
+   Débito André vira despesa variável de André (já paga); os cartões de benefício descontam do saldo do benefício. Ids fixos "lc-<id da compra>": sempre espelham o ListaCerta. */
 const LC_CAT='Mercado';
 let lcUnsub=null, lcData=null, lcStatus='', lcTimer=null;
 function stopCompras(){ if(lcUnsub) lcUnsub(); lcUnsub=null; lcData=null; }
@@ -373,6 +375,7 @@ function comprasDesired(){
     const date=lcDate(x), id='lc-'+x.id, who=cfg.who||'p1', n=Math.max(1,parseInt(x.parcelas)||1), inst=Math.round(val/n*100)/100;
     if(x.forma==='debito') v[id]={id,src:'listacerta',desc:lcLabel(x),cat:LC_CAT,value:val,payer:who,date,due:date,method:'debito',bank:cfg.bank||null,payWith:null,obs:LC_OBS};
     if(x.forma==='credito' && cfg.card) p[id]={id,src:'listacerta',date,card:cfg.card,desc:lcLabel(x),cat:LC_CAT,owner:who,n,inst,first:suggestFirst(cfg.card,date),obs:LC_OBS};
+    if(x.forma==='andre_debito') v[id]={id,src:'listacerta',desc:lcLabel(x),cat:LC_CAT,value:val,payer:'p2',date,due:date,method:'debito',bank:cfg.bankP2||null,payWith:null,obs:LC_OBS};
     if(x.forma==='andre' && cfg.cardP2) p[id]={id,src:'listacerta',date,card:cfg.cardP2,desc:lcLabel(x),cat:LC_CAT,owner:'p2',n,inst,first:suggestFirst(cfg.cardP2,date),obs:LC_OBS};
   });
   return {v,p};
@@ -396,6 +399,39 @@ async function syncCompras(){
   if(ops.length){ try{ await bulk(ops); }catch(e){ writeErr(e); } }
   scheduleRender();
 }
+// Nome da forma de pagamento de uma compra do ListaCerta, como aparece no Finanças
+function lcFormaNome(x){
+  const cfg=db.compras||{}, bid=lcBenCard(x.forma), bc=bid&&benById(bid);
+  if(bc) return benLabel(bc);
+  if(x.forma==='debito') return 'Débito'+(bankName(cfg.bank)?' · '+bankName(cfg.bank):'');
+  if(x.forma==='credito') return 'Crédito'+(cfg.card?' · '+cfg.card:'');
+  if(x.forma==='andre_debito') return 'Débito '+pname('p2')+(bankName(cfg.bankP2)?' · '+bankName(cfg.bankP2):'');
+  return x.formaNome||x.forma;
+}
+const LC_CORES={debito:'#2b7a78',credito:'#7b5ea7',andre_debito:'#3a6ea5'};
+const lcCor = x => LC_CORES[x.forma] || (lcBenCard(x.forma) ? '#e07a1f' : '#888');
+function lcMonth(M){ return (lcData||[]).filter(x=>x.data.slice(0,7)===M).sort((a,b)=>a.data.localeCompare(b.data)); }
+function lcMonthHTML(){
+  if(!(db.compras&&db.compras.on)) return '';
+  const cs=lcMonth(month); if(!cs.length) return '';
+  const tot=cs.reduce((a,x)=>a+num(x.valor),0), g={};
+  cs.forEach(x=>{ const k=lcFormaNome(x); (g[k]=g[k]||{v:0,n:0,cor:lcCor(x)}); g[k].v+=num(x.valor); g[k].n++; });
+  const prev=lcMonth(madd(month,-1)).reduce((a,x)=>a+num(x.valor),0);
+  return `<div class="card" data-lcmes="1" style="cursor:pointer"><h2>${icon('cart')}Mercado do mês<span class="muted" style="margin-left:auto;font-weight:400;font-size:.85rem">compras ›</span></h2>
+    <div class="big">${brl(tot)}</div>
+    <div class="muted">${cs.length} compra${cs.length>1?'s':''} no ListaCerta${prev?` · mês anterior ${brl(prev)} <b class="${tot>prev?'neg':'pos'}">${tot>prev?'▲':'▼'} ${Math.abs((tot-prev)/prev*100).toFixed(0)}%</b>`:''}</div>
+    <div style="margin-top:10px">${Object.entries(g).sort((a,b)=>b[1].v-a[1].v).map(([k,o])=>`<div class="catrow"><div class="row"><span>${esc(k)} <small class="muted">· ${o.n}</small></span><b>${brl(o.v)}</b></div>
+      <div class="bar"><i style="width:${o.v/tot*100}%;background:${o.cor}"></i></div></div>`).join('')}</div></div>`;
+}
+function lcMonthSheet(){
+  const cs=lcMonth(month);
+  openSheet(`<h3>Mercado · ${esc(mlabel(month))}</h3>
+    ${cs.map(x=>`<div class="sumline"><span>${dshort(x.data)}${x.local?' · '+esc(x.local):''}<br><small class="muted">${esc(lcFormaNome(x))}${x.parcelas>1?' · '+x.parcelas+'×':''}${x.qtdItens?' · '+x.qtdItens+' itens':''}</small></span><b style="white-space:nowrap">${brl(num(x.valor))}</b></div>`).join('')}
+    <div class="sumline total"><span>Total</span><span>${brl(cs.reduce((a,x)=>a+num(x.valor),0))}</span></div>
+    <p class="hint" style="margin-top:10px">Valores pagos no caixa, como registrados no ListaCerta. Débito e crédito já estão nas suas contas e faturas; os cartões de benefício descontam do saldo de cada cartão.</p>
+    <div class="actions"><a class="btn primary" style="text-align:center;text-decoration:none" href="../listacerta/" target="_blank" rel="noopener">Abrir o ListaCerta</a><button class="btn" id="cancel">Fechar</button></div>`,
+  (ov,close)=>{ ov.querySelector('#cancel').onclick=close; });
+}
 function lcInfo(o){
   openSheet(`<h3>${esc(o.desc)}</h3>
     <div class="big">${brl(o.value!=null?o.value:o.inst*o.n)}</div>${o.n>1?`<p class="muted" style="margin-top:0">${o.n}× de ${brl(o.inst)}</p>`:''}
@@ -407,78 +443,146 @@ function lcInfo(o){
   (ov,close)=>{ ov.querySelector('#cancel').onclick=close; });
 }
 
-/* ---------- Ticket (cartão benefício) ----------
-   Saldo = créditos mensais + ajustes (conferência com o app do Ticket) − gastos (ListaCerta + lançados aqui).
-   Não entra no saldo dos salários: é um dinheiro à parte. O que sobra passa para o mês seguinte. */
-const tCfg = () => db.ticketCfg || {on:false,credit:0,day:1,since:null,vals:{}};
-const tCredit = k => { const c=tCfg(); return (c.vals&&c.vals[k]!=null) ? c.vals[k] : (c.credit||0); };
-function ticketMoves(){
-  const c=tCfg(), out=[]; if(!c.on||!c.since) return out;
-  monthsBetween(c.since, madd(today().slice(0,7),12)).forEach(k=>{ const v=tCredit(k);
+/* ---------- Cartões de benefício (vale-alimentação) ----------
+   Funcionam como os cartões de crédito: uma lista, cada cartão com o próprio saldo.
+   Saldo = créditos mensais (valor padrão ou o informado no mês) + ajustes − gastos (ListaCerta + lançados aqui).
+   Quando a empresa troca de cartão: cadastre o novo e informe no antigo o último mês de crédito;
+   o saldo que sobrou no antigo continua aparecendo até zerar. Não entra no saldo dos salários. */
+function benLegacy(){ // versão anterior (um benefício por pessoa) → lista
+  const out=[], b=db.beneficios||{};
+  ['p1','p2'].forEach(w=>{ let c=b[w]; if(!c && w==='p1' && db.ticketCfg && db.ticketCfg.on) c={...db.ticketCfg, nome:'Ticket'};
+    if(c && c.on) out.push({id:'b-'+w, nome:c.nome||(w==='p1'?'Vale-alimentação':'Benefício '+pname('p2')), who:w, credit:c.credit||0, day:c.day||1, since:c.since||today().slice(0,7), ate:null, vals:c.vals||{}, encerrado:false}); });
+  return out;
+}
+const benCards = () => (db.benCards && db.benCards.length) ? db.benCards : benLegacy();
+function saveBenCards(list){ db.benCards=list; putConfig(); }
+let benMigrated=false;
+function migrateBen(){ if(benMigrated||!gotConfig) return; benMigrated=true; if(!(db.benCards&&db.benCards.length) && benLegacy().length) saveBenCards(benLegacy()); }
+const benById = id => benCards().find(c=>c.id===id);
+const benLabel = c => c.nome + (c.who==='p2' && !c.nome.toLowerCase().includes(pname('p2').toLowerCase()) ? ' ('+pname('p2')+')' : '');
+const benCredit = (c,k) => (c.vals && c.vals[k]!=null) ? c.vals[k] : (c.credit||0);
+function lcBenCard(forma){ // forma de pagamento do ListaCerta → id do cartão de benefício
+  if(!forma) return null; if(forma.startsWith('ben:')) return forma.slice(4);
+  const w = forma==='ticket' ? 'p1' : forma==='andre_beneficio' ? 'p2' : null; if(!w) return null;
+  const c = benCards().filter(c=>c.who===w).sort((a,b)=>(a.since||'').localeCompare(b.since||''))[0]; return c ? c.id : null;
+}
+const logCard = x => x.card || ('b-'+(x.who||'p1'));
+function benMoves(id){
+  const c=benById(id), out=[]; if(!c || !c.since) return out;
+  monthsBetween(c.since, c.ate || madd(today().slice(0,7),12)).forEach(k=>{ const v=benCredit(c,k);
     if(v) out.push({date:k+'-'+pad2(Math.min(c.day||1,lastDay(k))),value:v,desc:'Crédito do mês',kind:'credito',k}); });
-  (lcData||[]).filter(x=>x.forma==='ticket' && x.data.slice(0,7)>=c.since).forEach(x=>{ const v=Math.round(num(x.valor)*100)/100;
+  (lcData||[]).filter(x=>lcBenCard(x.forma)===id).forEach(x=>{ const v=Math.round(num(x.valor)*100)/100;
     if(v) out.push({date:lcDate(x),value:-v,desc:lcLabel(x),kind:'lc'}); });
-  (db.ticketlog||[]).forEach(x=>out.push({date:x.date,value:x.kind==='ajuste'?x.value:-x.value,desc:x.desc||(x.kind==='ajuste'?'Ajuste de saldo':'Gasto'),kind:x.kind,id:x.id}));
+  (db.ticketlog||[]).filter(x=>logCard(x)===id).forEach(x=>out.push({date:x.date,value:x.kind==='ajuste'?x.value:-x.value,desc:x.desc||(x.kind==='ajuste'?'Ajuste de saldo':'Gasto'),kind:x.kind,id:x.id}));
   return out.sort((a,b)=>a.date.localeCompare(b.date));
 }
-const ticketBal = d => Math.round(ticketMoves().filter(m=>m.date<=d).reduce((a,m)=>a+m.value,0)*100)/100;
-function ticketMonth(M){
-  const mv=ticketMoves().filter(m=>m.date.slice(0,7)===M), sum=f=>Math.round(mv.filter(f).reduce((a,m)=>a+m.value,0)*100)/100;
-  return {mv, ini:ticketBal(addDays(M+'-01',-1)), cred:sum(m=>m.kind==='credito'), lc:-sum(m=>m.kind==='lc'), gasto:-sum(m=>m.kind==='gasto'),
-    aj:sum(m=>m.kind==='ajuste'), fim:ticketBal(M+'-'+pad2(lastDay(M)))};
+const benBal = (id,d) => Math.round(benMoves(id).filter(m=>m.date<=d).reduce((a,m)=>a+m.value,0)*100)/100;
+function benMonth(id,M){
+  const mv=benMoves(id).filter(m=>m.date.slice(0,7)===M), sum=f=>Math.round(mv.filter(f).reduce((a,m)=>a+m.value,0)*100)/100;
+  return {mv, ini:benBal(id,addDays(M+'-01',-1)), cred:sum(m=>m.kind==='credito'), lc:-sum(m=>m.kind==='lc'), gasto:-sum(m=>m.kind==='gasto'),
+    aj:sum(m=>m.kind==='ajuste'), fim:benBal(id,M+'-'+pad2(lastDay(M)))};
 }
-function ticketHTML(){
-  const c=tCfg(); if(!c.on) return '';
-  const t=today(), M=month, cur=M===t.slice(0,7), tm=ticketMonth(M), now=ticketBal(t);
-  return `<div class="card" data-ticket="sheet" style="cursor:pointer"><h2>${icon('wallet')}Ticket<span class="muted" style="margin-left:auto;font-weight:400;font-size:.85rem">detalhes ›</span></h2>
+function benVisible(c,M){ // aparece no Início no mês M?
+  if(!c.since || c.since>M) return false;
+  if(!c.encerrado && (!c.ate || c.ate>=M)) return true;
+  const tm=benMonth(c.id,M); return Math.abs(tm.ini)>0.004 || Math.abs(tm.fim)>0.004 || tm.mv.length>0;
+}
+function benHTML(){
+  const list=benCards().filter(c=>benVisible(c,month)); if(!list.length) return '';
+  const t=today(), cur=month===t.slice(0,7);
+  return list.map(c=>{ const tm=benMonth(c.id,month), now=benBal(c.id,t), semCred=!tm.mv.some(m=>m.kind==='credito') && !(c.ate && c.ate<month);
+    return `<div class="card" data-ben="sheet|${c.id}" style="cursor:pointer"><h2>${icon('wallet')}${esc(c.nome)}${c.who==='p2'?` <span class="chip p2">${esc(pname('p2'))}</span>`:''}${c.ate&&c.ate<month?' <span class="chip var">sem crédito novo</span>':''}<span class="muted" style="margin-left:auto;font-weight:400;font-size:.85rem">detalhes ›</span></h2>
     ${cur?`<div class="muted">Saldo agora</div><div class="big ${now<0?'neg':'pos'}">${brl(now)}</div>`:''}
     <div class="sumline"><span>Sobra do mês anterior</span><span class="${tm.ini<0?'neg':''}">${brl(tm.ini)}</span></div>
-    <div class="sumline"><span>Crédito de ${esc(mlabel(M).toLowerCase())}</span><span class="pos">+ ${brl(tm.cred)}</span></div>
+    ${tm.cred?`<div class="sumline"><span>Crédito de ${esc(mlabel(month).toLowerCase())}</span><span class="pos">+ ${brl(tm.cred)}</span></div>`:''}
+    ${semCred?`<div class="sumline"><button class="link" style="margin:0" data-ben="cred|${c.id}">+ Informar o crédito de ${esc(mlabel(month).toLowerCase())}</button></div>`:''}
     ${tm.lc?`<div class="sumline"><span>Mercado (ListaCerta)</span><span>− ${brl(tm.lc)}</span></div>`:''}
     ${tm.gasto?`<div class="sumline"><span>Outros gastos</span><span>− ${brl(tm.gasto)}</span></div>`:''}
     ${tm.aj?`<div class="sumline muted"><span>Ajustes de saldo</span><span>${tm.aj>0?'+ ':'− '}${brl(Math.abs(tm.aj))}</span></div>`:''}
     <div class="sumline total"><span>${cur?'Sobra prevista no fim do mês':'Sobra no fim do mês'}</span><span class="${tm.fim<0?'neg':'pos'}">${brl(tm.fim)}</span></div>
-    <div class="actions" style="margin-top:10px"><button class="btn" data-ticket="conferir">Conferir saldo</button><button class="btn primary" data-ticket="gasto">+ Gasto</button></div></div>`;
+    <div class="actions" style="margin-top:10px"><button class="btn" data-ben="conferir|${c.id}">Conferir saldo</button><button class="btn primary" data-ben="gasto|${c.id}">+ Gasto</button></div></div>`; }).join('');
 }
-function ticketSheet(){
-  const M=month, tm=ticketMonth(M);
-  openSheet(`<h3>Ticket · ${esc(mlabel(M))}</h3>
-    <div class="sumline"><span>Sobra do mês anterior</span><span>${brl(tm.ini)}</span></div>
+function benCreditPrompt(id,k){
+  const c=benById(id); if(!c) return;
+  const ans=prompt(`Crédito do ${c.nome} em ${mlabel(k).toLowerCase()} (R$).\nDeixe vazio para usar o valor padrão (${brl(c.credit||0)}).`, benCredit(c,k)?fmtIn(benCredit(c,k)):'');
+  if(ans===null) return false;
+  const vals={...(c.vals||{})}; if(ans.trim()==='') delete vals[k]; else vals[k]=num(ans);
+  saveBenCards(benCards().map(x=>x.id===id?{...x,vals}:x)); render(); return true;
+}
+function benSheet(id){
+  const c=benById(id); if(!c) return; const M=month, tm=benMonth(id,M);
+  openSheet(`<h3>${esc(benLabel(c))} · ${esc(mlabel(M))}</h3>
+    <div class="sumline"><span>Sobra do mês anterior</span><span style="white-space:nowrap">${brl(tm.ini)}</span></div>
     ${tm.mv.length?tm.mv.map(m=>`<div class="sumline"><span>${dshort(m.date)} · ${esc(m.desc)}${m.kind==='credito'?` <button class="link" style="margin:0;font-size:.8rem" data-tkcred="${m.k}">alterar</button>`:''}${m.id?` <button class="link" style="margin:0;font-size:.8rem;color:var(--danger)" data-tkdel="${m.id}">excluir</button>`:''}</span><span class="${m.value>0?'pos':''}" style="white-space:nowrap">${m.value>0?'+':'−'} ${brl(Math.abs(m.value))}</span></div>`).join(''):'<p class="muted">Nenhum movimento neste mês.</p>'}
     <div class="sumline total"><span>Sobra no fim do mês</span><span class="${tm.fim<0?'neg':'pos'}">${brl(tm.fim)}</span></div>
-    ${tm.mv.some(m=>m.kind==='credito')?'':`<button class="link" data-tkcred="${M}">Informar o crédito deste mês</button>`}
-    <p class="hint" style="margin-top:10px">O mercado entra sozinho pelo ListaCerta (compras pagas com Ticket). Use "+ Gasto" para o que não passou pela lista (padaria, restaurante…).</p>
-    <div class="actions" style="margin-top:12px"><button class="btn" id="conf">Conferir saldo</button><button class="btn" id="cancel">Fechar</button><button class="btn primary" id="gasto">+ Gasto</button></div>`,
-  (ov,close)=>{ const $=id=>ov.querySelector('#'+id); $('cancel').onclick=close;
-    $('conf').onclick=()=>{ close(); ticketConferir(); }; $('gasto').onclick=()=>{ close(); formTicketGasto(); };
-    ov.querySelectorAll('[data-tkdel]').forEach(b=>b.onclick=()=>{ if(!confirm('Excluir este lançamento do Ticket?')) return;
-      const id=b.dataset.tkdel; db.ticketlog=(db.ticketlog||[]).filter(x=>x.id!==id); delItem('ticketlog',id); close(); render(); ticketSheet(); });
-    ov.querySelectorAll('[data-tkcred]').forEach(b=>b.onclick=()=>{ const k=b.dataset.tkcred;
-      const ans=prompt(`Crédito do Ticket em ${mlabel(k).toLowerCase()} (R$).\nDeixe vazio para usar o valor padrão (${brl(tCfg().credit||0)}).`, fmtIn(tCredit(k)));
-      if(ans===null) return; const c={...tCfg()}; c.vals={...(c.vals||{})}; if(ans.trim()==='') delete c.vals[k]; else c.vals[k]=num(ans);
-      db.ticketCfg=c; putConfig(); close(); render(); ticketSheet(); }); });
+    ${tm.mv.some(m=>m.kind==='credito')||(c.ate&&c.ate<M)?'':`<button class="link" data-tkcred="${M}">+ Informar o crédito deste mês</button>`}
+    <p class="hint" style="margin-top:10px">O crédito de cada mês pode ser diferente (férias, por exemplo): toque em "alterar". O mercado entra sozinho pelo ListaCerta; use "+ Gasto" para o resto (padaria, restaurante…).</p>
+    <div class="actions" style="margin-top:12px"><button class="btn" id="edit">Editar cartão</button><button class="btn" id="conf">Conferir saldo</button><button class="btn primary" id="gasto">+ Gasto</button></div>
+    <button class="btn" style="width:100%;margin-top:8px;background:none" id="cancel">Fechar</button>`,
+  (ov,close)=>{ const $=x=>ov.querySelector('#'+x); $('cancel').onclick=close;
+    $('edit').onclick=()=>{ close(); formBenCard(c); };
+    $('conf').onclick=()=>{ close(); benConferir(id); }; $('gasto').onclick=()=>{ close(); formBenGasto(id); };
+    ov.querySelectorAll('[data-tkdel]').forEach(b=>b.onclick=()=>{ if(!confirm('Excluir este lançamento?')) return;
+      const lid=b.dataset.tkdel; db.ticketlog=(db.ticketlog||[]).filter(x=>x.id!==lid); delItem('ticketlog',lid); close(); render(); benSheet(id); });
+    ov.querySelectorAll('[data-tkcred]').forEach(b=>b.onclick=()=>{ if(benCreditPrompt(id,b.dataset.tkcred)){ close(); benSheet(id); } }); });
 }
-function formTicketGasto(){
-  openSheet(`<h3>Gasto no Ticket</h3>
+function formBenGasto(id){
+  const c=benById(id); if(!c) return;
+  openSheet(`<h3>Gasto no ${esc(benLabel(c))}</h3>
     <label class="f">Descrição<input id="desc" placeholder="Ex.: Padaria, Restaurante"></label>
     <div class="f2"><label class="f">Valor (R$)<input id="value" inputmode="decimal" placeholder="0,00"></label>
       <label class="f">Data<input id="date" type="date" value="${defaultDate()}"></label></div>
-    <p class="hint">Saldo do Ticket agora: ${brl(ticketBal(today()))}. Compras do mercado lançadas no ListaCerta já entram sozinhas.</p>
+    <p class="hint">Saldo agora: ${brl(benBal(id,today()))}. Compras do mercado lançadas no ListaCerta já entram sozinhas.</p>
     <div class="actions"><button class="btn" id="cancel">Cancelar</button><button class="btn primary" id="ok">Salvar</button></div>`,
-  (ov,close)=>{ const $=id=>ov.querySelector('#'+id); $('cancel').onclick=close;
+  (ov,close)=>{ const $=x=>ov.querySelector('#'+x); $('cancel').onclick=close;
     $('ok').onclick=()=>{ const value=num($('value').value); if(!value){ toast('Informe o valor'); return; }
-      const x={id:uid(),kind:'gasto',desc:$('desc').value.trim()||'Gasto',value,date:$('date').value||today()};
-      db.ticketlog=db.ticketlog||[]; db.ticketlog.push(x); putItem('ticketlog',x); toast('Gasto lançado no Ticket'); close(); render(); };
+      const x={id:uid(),card:id,kind:'gasto',desc:$('desc').value.trim()||'Gasto',value,date:$('date').value||today()};
+      db.ticketlog=db.ticketlog||[]; db.ticketlog.push(x); putItem('ticketlog',x); toast('Gasto lançado'); close(); render(); };
     setTimeout(()=>$('desc').focus(),50); });
 }
-function ticketConferir(){
-  const cur=ticketBal(today());
-  const ans=prompt(`Saldo que aparece agora no app do Ticket (R$).\nPelo Finanças, o saldo seria ${brl(cur)}.`, '');
+function benAjuste(id, real, desc){
+  const diff=Math.round((real-benBal(id,today()))*100)/100; if(!diff) return false;
+  const x={id:uid(),card:id,kind:'ajuste',desc,value:diff,date:today()}; db.ticketlog=db.ticketlog||[]; db.ticketlog.push(x); putItem('ticketlog',x); return true;
+}
+function benConferir(id){
+  const c=benById(id); if(!c) return; const cur=benBal(id,today());
+  const ans=prompt(`Saldo que aparece agora no app do ${c.nome} (R$).\nPelo Finanças, o saldo seria ${brl(cur)}.`, '');
   if(ans===null||ans.trim()==='') return;
-  const diff=Math.round((num(ans)-cur)*100)/100;
-  if(!diff){ toast('Saldo confere ✓'); return; }
-  const x={id:uid(),kind:'ajuste',desc:'Ajuste (conferência com o app do Ticket)',value:diff,date:today()};
-  db.ticketlog=db.ticketlog||[]; db.ticketlog.push(x); putItem('ticketlog',x); toast('Saldo ajustado'); render();
+  toast(benAjuste(id,num(ans),'Ajuste (conferência com o app do cartão)')?'Saldo ajustado':'Saldo confere ✓'); render();
+}
+function formBenCard(c){
+  const isNew=!c, M0=today().slice(0,7);
+  c=c||{nome:'',who:'p1',credit:'',day:'',since:M0,ate:null,vals:{},encerrado:false};
+  openSheet(`<h3>${isNew?'Novo cartão de benefício':'Editar '+esc(c.nome)}</h3>
+    <label class="f">Nome do cartão<input id="bnome" value="${esc(c.nome)}" placeholder="Ex.: Ticket, VR, Alelo, Sodexo"></label>
+    <label class="f">De quem é${pickHTML('who',c.who||'p1')}</label>
+    <div class="f2"><label class="f">Crédito padrão por mês (R$)<input id="bcred" inputmode="decimal" value="${c.credit?fmtIn(c.credit):''}" placeholder="Opcional"></label>
+      <label class="f">Cai todo dia<input id="bday" type="number" min="1" max="31" inputmode="numeric" value="${esc(c.day||'')}" placeholder="Ex.: 5"></label></div>
+    <p class="hint">Se o valor mudar num mês (férias, por exemplo), informe direto no card do cartão, no Início. Sem crédito padrão, você informa o valor de cada mês.</p>
+    <div class="f2"><label class="f">Primeiro mês de crédito<input id="bsince" type="month" value="${esc(c.since||M0)}"></label>
+      <label class="f">Último mês de crédito<input id="bate" type="month" value="${esc(c.ate||'')}"></label></div>
+    <p class="hint">Trocou de cartão? No cartão antigo, informe o último mês em que caiu crédito. O saldo que sobrou continua aparecendo até zerar.</p>
+    ${isNew?`<label class="f">Saldo de hoje no app do cartão (R$)<input id="bsaldo" inputmode="decimal" placeholder="Deixe vazio se ainda não tem saldo"></label>`:''}
+    ${isNew?'':`<label class="f" style="display:flex;gap:8px;align-items:center;color:var(--ink);font-weight:500"><input type="checkbox" id="benc" ${c.encerrado?'checked':''} style="width:auto;margin:0"> Cartão encerrado (some do ListaCerta e do Início quando o saldo zerar)</label>`}
+    <div class="actions">${isNew?'':'<button class="btn danger" id="del">Excluir</button>'}<button class="btn" id="cancel">Cancelar</button><button class="btn primary" id="ok">Salvar</button></div>`,
+  (ov,close)=>{ const $=x=>ov.querySelector('#'+x); $('cancel').onclick=close;
+    if($('del')) $('del').onclick=()=>{ if(!confirm('Excluir este cartão e todo o histórico dele? Se ele só parou de receber crédito, prefira informar o último mês.')) return;
+      (db.ticketlog||[]).filter(x=>logCard(x)===c.id).forEach(x=>delItem('ticketlog',x.id)); db.ticketlog=(db.ticketlog||[]).filter(x=>logCard(x)!==c.id);
+      saveBenCards(benCards().filter(x=>x.id!==c.id)); close(); render(); };
+    $('ok').onclick=()=>{ const nome=$('bnome').value.trim(); if(!nome){ toast('Informe o nome do cartão'); return; }
+      const since=$('bsince').value||M0, ate=$('bate').value||null; if(ate && ate<since){ toast('O último mês não pode ser antes do primeiro'); return; }
+      const o={...c, nome, who:ov.querySelector('[data-pick=who]').dataset.val, credit:num($('bcred').value)||0, day:Math.max(1,Math.min(31,parseInt($('bday').value)||1)), since, ate, encerrado:$('benc')?$('benc').checked:false};
+      if(isNew){ o.id=uid(); saveBenCards([...benCards(),o]); const sv=$('bsaldo').value.trim(); if(sv!=='') benAjuste(o.id,num(sv),'Saldo inicial'); }
+      else saveBenCards(benCards().map(x=>x.id===o.id?o:x));
+      toast(isNew?'Cartão cadastrado':'Cartão atualizado'); close(); render(); }; });
+}
+function benConfigHTML(){
+  const list=benCards();
+  return `<div class="card"><h2>${icon('wallet')}Cartões de benefício</h2>
+    ${list.length?list.map(c=>`<div class="listedit"><span data-bencard="${c.id}" style="cursor:pointer">${esc(benLabel(c))} <small class="muted">· saldo ${brl(benBal(c.id,today()))}${c.ate?' · crédito até '+esc(mshort(c.ate)):''}${c.encerrado?' · encerrado':''} ›</small></span></div>`).join('')
+      :'<p class="muted" style="margin-top:0;font-size:.85rem">Cadastre o vale-alimentação (seu e do André) para acompanhar o saldo de cada cartão: crédito do mês, mercado (ListaCerta) e outros gastos. A sobra passa para o mês seguinte.</p>'}
+    <button class="btn primary" style="width:100%;margin-top:8px" data-bennew="1">+ Novo cartão de benefício</button>
+    <p class="hint" style="margin:8px 0 0">Os cartões cadastrados aqui aparecem no ListaCerta na hora de fechar a compra. O saldo deles não entra no saldo dos salários.</p></div>`;
 }
 
 /* ---------- Notificações (push via Firebase Cloud Messaging) ----------
@@ -713,7 +817,7 @@ function summary(k){
   return s;
 }
 
-const ICONS={"home": "<path d=\"M3 10.5 12 3l9 7.5\"/><path d=\"M5 9.5V21h14V9.5\"/><path d=\"M10 21v-6h4v6\"/>", "coins": "<ellipse cx=\"9\" cy=\"6\" rx=\"6\" ry=\"2.5\"/><path d=\"M3 6v4c0 1.4 2.7 2.5 6 2.5s6-1.1 6-2.5V6\"/><path d=\"M3 10v4c0 1.4 2.7 2.5 6 2.5\"/><ellipse cx=\"16\" cy=\"14\" rx=\"5\" ry=\"2.2\"/><path d=\"M11 14v4c0 1.2 2.2 2.2 5 2.2s5-1 5-2.2v-4\"/>", "calendar": "<rect x=\"3\" y=\"4.5\" width=\"18\" height=\"16\" rx=\"2.5\"/><path d=\"M3 9.5h18M8 3v3M16 3v3\"/><path d=\"M7.5 13.5h3M7.5 17h6\"/>", "card": "<rect x=\"2.5\" y=\"5\" width=\"19\" height=\"14\" rx=\"2.5\"/><path d=\"M2.5 10h19M6 15h4\"/>", "gear": "<circle cx=\"12\" cy=\"12\" r=\"3\"/><path d=\"M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6\"/><circle cx=\"12\" cy=\"12\" r=\"6.3\"/>", "chart": "<path d=\"M5 20v-8M10.5 20V5M16 20v-6M21.5 20h-19\"/>", "pie": "<path d=\"M21 12A9 9 0 1 1 12 3v9z\"/><path d=\"M15 3.5A9 9 0 0 1 20.5 9H15z\"/>", "bank": "<path d=\"M3 9.5 12 4l9 5.5\"/><path d=\"M5 10v8M9.5 10v8M14.5 10v8M19 10v8\"/><path d=\"M3 20.5h18\"/>", "bell": "<path d=\"M6 16v-5a6 6 0 1 1 12 0v5l1.5 2h-15z\"/><path d=\"M10 20.5a2 2 0 0 0 4 0\"/>", "wallet": "<rect x=\"3\" y=\"6\" width=\"18\" height=\"14\" rx=\"2.5\"/><path d=\"M16.5 11h4.5v4h-4.5a2 2 0 0 1 0-4z\"/><path d=\"M6 6l9.5-3 1 3\"/>", "target": "<circle cx=\"12\" cy=\"12\" r=\"9\"/><circle cx=\"12\" cy=\"12\" r=\"5\"/><circle cx=\"12\" cy=\"12\" r=\"1.5\"/>", "alert": "<path d=\"M12 3 2.5 20h19z\"/><path d=\"M12 9.5v5M12 17.5v.5\"/>", "trend": "<path d=\"M3 17l6-6 4 4 8-8\"/><path d=\"M15 7h6v6\"/>"};
+const ICONS={"home": "<path d=\"M3 10.5 12 3l9 7.5\"/><path d=\"M5 9.5V21h14V9.5\"/><path d=\"M10 21v-6h4v6\"/>", "coins": "<ellipse cx=\"9\" cy=\"6\" rx=\"6\" ry=\"2.5\"/><path d=\"M3 6v4c0 1.4 2.7 2.5 6 2.5s6-1.1 6-2.5V6\"/><path d=\"M3 10v4c0 1.4 2.7 2.5 6 2.5\"/><ellipse cx=\"16\" cy=\"14\" rx=\"5\" ry=\"2.2\"/><path d=\"M11 14v4c0 1.2 2.2 2.2 5 2.2s5-1 5-2.2v-4\"/>", "calendar": "<rect x=\"3\" y=\"4.5\" width=\"18\" height=\"16\" rx=\"2.5\"/><path d=\"M3 9.5h18M8 3v3M16 3v3\"/><path d=\"M7.5 13.5h3M7.5 17h6\"/>", "card": "<rect x=\"2.5\" y=\"5\" width=\"19\" height=\"14\" rx=\"2.5\"/><path d=\"M2.5 10h19M6 15h4\"/>", "gear": "<circle cx=\"12\" cy=\"12\" r=\"3\"/><path d=\"M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6\"/><circle cx=\"12\" cy=\"12\" r=\"6.3\"/>", "chart": "<path d=\"M5 20v-8M10.5 20V5M16 20v-6M21.5 20h-19\"/>", "pie": "<path d=\"M21 12A9 9 0 1 1 12 3v9z\"/><path d=\"M15 3.5A9 9 0 0 1 20.5 9H15z\"/>", "bank": "<path d=\"M3 9.5 12 4l9 5.5\"/><path d=\"M5 10v8M9.5 10v8M14.5 10v8M19 10v8\"/><path d=\"M3 20.5h18\"/>", "bell": "<path d=\"M6 16v-5a6 6 0 1 1 12 0v5l1.5 2h-15z\"/><path d=\"M10 20.5a2 2 0 0 0 4 0\"/>", "wallet": "<rect x=\"3\" y=\"6\" width=\"18\" height=\"14\" rx=\"2.5\"/><path d=\"M16.5 11h4.5v4h-4.5a2 2 0 0 1 0-4z\"/><path d=\"M6 6l9.5-3 1 3\"/>", "target": "<circle cx=\"12\" cy=\"12\" r=\"9\"/><circle cx=\"12\" cy=\"12\" r=\"5\"/><circle cx=\"12\" cy=\"12\" r=\"1.5\"/>", "alert": "<path d=\"M12 3 2.5 20h19z\"/><path d=\"M12 9.5v5M12 17.5v.5\"/>", "cart": "<path d=\"M2.5 4h2.5l2.2 10.5h10.6l2-7.5H6\"/><circle cx=\"9\" cy=\"19\" r=\"1.4\"/><circle cx=\"17\" cy=\"19\" r=\"1.4\"/>", "trend": "<path d=\"M3 17l6-6 4 4 8-8\"/><path d=\"M15 7h6v6\"/>"};
 const icon=n=>`<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n]}</svg>`;
 /* ---------- Salários e vencimentos ---------- */
 const pad2 = n => String(n).padStart(2,'0');
@@ -1233,7 +1337,8 @@ function renderResumo(){
     ${up.length?`<div class="sumline total"><span>Total</span><span>${brl(up.reduce((a,x)=>a+x.value,0))}</span></div>`:''}</div>`;
   // bancos (inclui cheque especial)
   html+=banksHTML();
-  html+=ticketHTML();
+  html+=lcMonthHTML();
+  html+=benHTML();
   // orçamento
   html+=budgetHTML(tracked.length?pWho:'p1', month);
   // caixinhas
@@ -1447,20 +1552,10 @@ function renderConfig(){
       <label class="f">Quem faz as compras (débito e crédito)<select id="lcWho"><option value="p1" ${(db.compras&&db.compras.who)!=='p2'?'selected':''}>${esc(pname('p1'))}</option><option value="p2" ${(db.compras&&db.compras.who)==='p2'?'selected':''}>${esc(pname('p2'))}</option></select></label>
       <label class="f">Débito sai do banco<select id="lcBank">${bankOpts(db.compras&&db.compras.bank)}</select></label>
       <div class="f2"><label class="f">Crédito vai para o cartão<select id="lcCard"><option value="">— não lançar —</option>${db.cards.map(c=>`<option ${db.compras&&db.compras.card===c?'selected':''}>${esc(c)}</option>`).join('')}</select></label>
-        <label class="f">"Cartão ${esc(pname('p2'))}" vai para<select id="lcCardP2"><option value="">— não lançar —</option>${db.cards.map(c=>`<option ${db.compras&&db.compras.cardP2===c?'selected':''}>${esc(c)}</option>`).join('')}</select></label></div>
-      <p class="hint">Débito: entra como despesa variável já paga. Crédito: entra como compra no cartão, com as parcelas informadas (fatura conforme o fechamento). "Cartão ${esc(pname('p2'))}": compra no cartão, como gasto de ${esc(pname('p2'))}. Ticket: desconta do saldo do Ticket, abaixo.</p>
+        <label class="f">Débito de ${esc(pname('p2'))} sai do banco<select id="lcBankP2">${bankOpts(db.compras&&db.compras.bankP2)}</select></label></div>
+      <p class="hint">Débito: entra como despesa variável já paga. Crédito: entra como compra no cartão, com as parcelas informadas (fatura conforme o fechamento). Débito de ${esc(pname('p2'))}: despesa paga de ${esc(pname('p2'))}. Cartões de benefício: descontam do saldo do cartão usado (cadastre em "Cartões de benefício", abaixo).</p>
       ${db.compras&&db.compras.on?`<p class="${/Sem permissão|Erro/.test(lcStatus)?'neg':'muted'}" style="margin:0;font-size:.85rem">${esc(lcStatus||'')}</p>`:''}</div>
-    <div class="card"><h2>Ticket (benefício)</h2>${(()=>{ const c=tCfg(); return c.on
-      ? `<p class="muted" style="margin-top:0;font-size:.85rem">Saldo agora: <b>${brl(ticketBal(today()))}</b>. O que sobra passa para o mês seguinte. O saldo do Ticket não entra no saldo dos salários.</p>
-        <div class="f2"><label class="f">Crédito por mês (R$)<input id="tkCredit" inputmode="decimal" value="${fmtIn(c.credit)}"></label>
-          <label class="f">Cai todo dia<input id="tkDay" type="number" min="1" max="31" inputmode="numeric" value="${esc(c.day||1)}"></label></div>
-        <p class="hint">Se num mês o valor for diferente, altere direto no card do Ticket (Início → Ticket → alterar).</p>
-        <button class="link" id="tkOff" style="color:var(--danger)">Desativar o Ticket</button>`
-      : `<p class="muted" style="margin-top:0;font-size:.85rem">Acompanhe o saldo do cartão Ticket: crédito do mês, compras do mercado (ListaCerta) e outros gastos, com a sobra passando para o mês seguinte.</p>
-        <div class="f2"><label class="f">Crédito por mês (R$)<input id="tkCredit" inputmode="decimal" placeholder="Ex.: 800,00"></label>
-          <label class="f">Cai todo dia<input id="tkDay" type="number" min="1" max="31" inputmode="numeric" placeholder="Ex.: 5"></label></div>
-        <label class="f">Saldo de hoje no app do Ticket (R$)<input id="tkSaldo" inputmode="decimal" placeholder="Ex.: 312,40"></label>
-        <button class="btn primary" style="width:100%" id="tkOn">Ativar Ticket</button>`; })()}</div>
+    ${benConfigHTML()}
     <div class="card"><h2>Bancos</h2>
       ${banksOf().map(b=>`<div class="listedit"><span data-bankedit="${b.id}" style="cursor:pointer">${esc(b.name)} <small class="muted">· ${esc(pname(b.who||'p1'))}${b.limit?' · cheque especial '+brl(b.limit):''} ›</small></span></div>`).join('')||'<p class="muted" style="margin-top:0">Cadastre suas contas bancárias (onde cai o salário, onde movimenta no dia a dia, onde cai o INSS…) e o limite do cheque especial de cada uma.</p>'}
       <button class="btn primary" style="width:100%;margin-top:8px" data-banknew="1">+ Adicionar banco</button></div>
@@ -1524,16 +1619,8 @@ function renderConfig(){
   const atSave=()=>{ db.atelie={on:document.getElementById('atOn').checked, bank:document.getElementById('atBank').value||null, who:document.getElementById('atWho').value}; putConfig(); startAtelie(); scheduleAtelie(); render(); };
   ['atOn','atBank','atWho'].forEach(id=>document.getElementById(id).addEventListener('change',atSave));
   const $c=id=>document.getElementById(id);
-  const lcSave=()=>{ db.compras={on:$c('lcOn').checked, who:$c('lcWho').value, bank:$c('lcBank').value||null, card:$c('lcCard').value||null, cardP2:$c('lcCardP2').value||null}; putConfig(); startCompras(); scheduleCompras(); render(); };
-  ['lcOn','lcWho','lcBank','lcCard','lcCardP2'].forEach(id=>$c(id).addEventListener('change',lcSave));
-  if($c('tkOn')) $c('tkOn').onclick=()=>{ const credit=num($c('tkCredit').value), day=Math.max(1,Math.min(31,parseInt($c('tkDay').value)||1)), saldo=$c('tkSaldo').value.trim();
-    if(!credit){ toast('Informe o crédito mensal do Ticket'); return; } if(saldo===''){ toast('Informe o saldo de hoje (0 se estiver zerado)'); return; }
-    db.ticketCfg={on:true,credit,day,since:today().slice(0,7),vals:{}}; putConfig(); startCompras();
-    const diff=Math.round((num(saldo)-ticketBal(today()))*100)/100;
-    if(diff){ const x={id:uid(),kind:'ajuste',desc:'Saldo inicial',value:diff,date:today()}; db.ticketlog=db.ticketlog||[]; db.ticketlog.push(x); putItem('ticketlog',x); }
-    toast('Ticket ativado'); render(); };
-  if($c('tkOff')) $c('tkOff').onclick=()=>{ if(!confirm('Desativar o Ticket? O histórico continua salvo e volta se você ativar de novo.')) return; db.ticketCfg={...tCfg(),on:false}; putConfig(); render(); };
-  if(tCfg().on) ['tkCredit','tkDay'].forEach(id=>$c(id).addEventListener('change',()=>{ db.ticketCfg={...tCfg(),credit:num($c('tkCredit').value),day:Math.max(1,Math.min(31,parseInt($c('tkDay').value)||1))}; putConfig(); toast('Ticket atualizado'); }));
+  const lcSave=()=>{ db.compras={on:$c('lcOn').checked, who:$c('lcWho').value, bank:$c('lcBank').value||null, card:$c('lcCard').value||null, cardP2:(db.compras&&db.compras.cardP2)||null, bankP2:$c('lcBankP2').value||null}; putConfig(); startCompras(); scheduleCompras(); render(); };
+  ['lcOn','lcWho','lcBank','lcCard','lcBankP2'].forEach(id=>$c(id).addEventListener('change',lcSave));
   document.getElementById('lockCfg').onclick=()=>formLock();
   if(document.getElementById('lockNow')) document.getElementById('lockNow').onclick=()=>showLock();
   document.getElementById('logout').onclick=()=>{ if(confirm('Sair desta conta neste aparelho?')) signOut(auth); };
@@ -1959,11 +2046,14 @@ document.getElementById('next').onclick=()=>{ month=madd(month,1); render(); };
 document.querySelectorAll('nav.tabs button').forEach(b=>b.onclick=()=>{ tab=b.dataset.tab; render(); window.scrollTo(0,0); });
 document.getElementById('fab').onclick=()=>{ tab==='resumo'?formConta('var'):tab==='cartao'?formCompra():tab==='salarios'?chooseAdd():fContas.type==='card'?formCompra():formConta(fContas.type==='fix'?'fix':'var'); };
 view.addEventListener('click',e=>{
-  const t=e.target.closest('[data-ticket],[data-bank],[data-banknew],[data-bankedit],[data-transfer],[data-od],[data-odplan],[data-odedit],[data-odnew],[data-cview],[data-cal],[data-budget],[data-sav],[data-box],[data-addsav],[data-delbox],[data-pmonth],[data-gomonth],[data-pwho],[data-pcat],[data-rec],[data-income],[data-goto],[data-cardcfg],[data-cpay],[data-pay],[data-edit],[data-type],[data-who],[data-cwho],[data-ccard],[data-call],[data-delcat],[data-delcard]');
+  const t=e.target.closest('[data-lcmes],[data-ben],[data-bencard],[data-bennew],[data-bank],[data-banknew],[data-bankedit],[data-transfer],[data-od],[data-odplan],[data-odedit],[data-odnew],[data-cview],[data-cal],[data-budget],[data-sav],[data-box],[data-addsav],[data-delbox],[data-pmonth],[data-gomonth],[data-pwho],[data-pcat],[data-rec],[data-income],[data-goto],[data-cardcfg],[data-cpay],[data-pay],[data-edit],[data-type],[data-who],[data-cwho],[data-ccard],[data-call],[data-delcat],[data-delcard]');
   if(!t) return;
   const d=t.dataset;
   const pm=d.pm||month;
-  if(d.ticket){ e.stopPropagation(); d.ticket==='gasto'?formTicketGasto():d.ticket==='conferir'?ticketConferir():ticketSheet(); return; }
+  if(d.ben){ e.stopPropagation(); const [ac,id]=d.ben.split('|'); ac==='gasto'?formBenGasto(id):ac==='conferir'?benConferir(id):ac==='cred'?benCreditPrompt(id,month):benSheet(id); return; }
+  if(d.lcmes){ lcMonthSheet(); return; }
+  if(d.bencard){ formBenCard(benById(d.bencard)); return; }
+  if(d.bennew){ formBenCard(); return; }
   if(d.bank){ bankSheet(d.bank); return; }
   if(d.banknew){ formBank(); return; }
   if(d.bankedit){ formBank(bankById(d.bankedit)); return; }
